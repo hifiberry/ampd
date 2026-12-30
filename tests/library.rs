@@ -1,0 +1,396 @@
+mod common;
+use ampd::library::*;
+use common::*;
+use lofty::tag::ItemKey;
+use std::fs;
+
+fn names(albums: &[Album]) -> Vec<&str> {
+    albums.iter().map(|a| a.name.as_str()).collect()
+}
+fn all_albums(lib: &Library) -> Vec<Album> {
+    lib.albums(&AlbumQuery::default()).unwrap()
+}
+fn artist_names(lib: &Library) -> Vec<String> {
+    lib.artists(&ArtistQuery::default()).unwrap().into_iter().map(|a| a.name).collect()
+}
+fn summary(name: &str) -> ArtistSummary {
+    ArtistSummary { name: name.into(), ..Default::default() }
+}
+
+#[test]
+fn every_supported_format_is_read_with_its_tags() {
+    for ext in ["flac", "mp3", "ogg", "opus", "m4a"] {
+        let m = Music::new();
+        fs::copy(fixture(&format!("tone.{ext}")), m.dir().join(format!("a.{ext}"))).unwrap();
+        let lib = m.scanned();
+        let t = &lib.tracks(&TrackQuery::default()).unwrap()[0];
+        assert_eq!(t.title.as_deref(), Some("Tone"), "{ext}");
+        assert_eq!(t.artists, ["Singer"], "{ext}");
+        assert_eq!(t.album_artists, ["Band"], "{ext}");
+        assert_eq!(t.album.as_deref(), Some("Tones"), "{ext}");
+        assert_eq!((t.track, t.disc), (Some(3), Some(1)), "{ext}");
+        assert_eq!(t.genres, ["Rock"], "{ext}");
+        assert_eq!(t.date.as_deref(), Some("1999"), "{ext}");
+        assert!((450..650).contains(&t.duration_ms), "{ext}: {}", t.duration_ms);
+        assert!(t.playable, "{ext}");
+    }
+}
+
+#[test]
+fn a_file_we_cannot_play_is_listed_and_marked() {
+    let m = Music::new();
+    fs::write(m.dir().join("old.wma"), b"not really").unwrap();
+    fs::write(m.dir().join("notes.txt"), b"text").unwrap();
+    let lib = m.scanned();
+    let t = lib.tracks(&TrackQuery::default()).unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].path, "old.wma");
+    assert!(!t[0].playable);
+}
+
+#[test]
+fn a_damaged_file_does_not_stop_the_scan() {
+    let m = Music::new();
+    fs::write(m.dir().join("bad.flac"), b"fLaC garbage").unwrap();
+    m.track("a/1.flac", "Good", "X", "t", 1);
+    let lib = m.scanned();
+    assert_eq!(lib.status().unwrap().tracks, 2);
+}
+
+#[test]
+fn discs_in_subfolders_are_one_album_in_disc_order() {
+    let m = Music::new();
+    for (p, disc, title) in [("X/Live/CD2/1.flac", "2", "second"), ("X/Live/CD1/1.flac", "1", "first")] {
+        m.song(p, &[(ItemKey::AlbumTitle, "Live"), (ItemKey::AlbumArtist, "X"), (ItemKey::TrackTitle, title),
+            (ItemKey::DiscNumber, disc), (ItemKey::TrackNumber, "1")]);
+    }
+    let lib = m.scanned();
+    let albums = all_albums(&lib);
+    assert_eq!(albums.len(), 1);
+    let detail = lib.album(albums[0].id).unwrap().unwrap();
+    let titles: Vec<_> = detail.tracks.iter().map(|t| t.title.clone().unwrap()).collect();
+    assert_eq!(titles, ["first", "second"]);
+}
+
+#[test]
+fn albums_sharing_a_name_are_kept_apart() {
+    let m = Music::new();
+    m.track("A/Best/1.flac", "Greatest Hits", "A", "t", 1);
+    m.track("B/Best/1.flac", "Greatest Hits", "B", "t", 1);
+    assert_eq!(all_albums(&m.scanned()).len(), 2);
+}
+
+#[test]
+fn an_untagged_compilation_is_one_album_by_various_artists() {
+    let m = Music::new();
+    for (i, a) in ["A", "B"].iter().enumerate() {
+        m.song(&format!("mix/{i}.flac"), &[(ItemKey::AlbumTitle, "Mix"), (ItemKey::TrackArtist, a)]);
+    }
+    let lib = m.scanned();
+    let albums = all_albums(&lib);
+    assert_eq!(albums.len(), 1);
+    assert_eq!(albums[0].artists, ["Various Artists"]);
+}
+
+#[test]
+fn ids_survive_a_new_database() {
+    let m = Music::new();
+    m.track("A/B/1.flac", "B", "A", "t", 1);
+    let first = all_albums(&m.scanned())[0].id;
+    fs::remove_file(m.tmp.path().join("library.db")).unwrap();
+    let lib = m.scanned();
+    assert_eq!(all_albums(&lib)[0].id, first);
+}
+
+#[test]
+fn a_second_scan_reads_nothing_and_leaves_the_version() {
+    let m = Music::new();
+    m.track("A/B/1.flac", "B", "A", "t", 1);
+    let lib = m.scanned();
+    let v = lib.status().unwrap().version;
+    let r = lib.scan().unwrap();
+    assert_eq!((r.added, r.updated, r.removed), (0, 0, 0));
+    assert_eq!(lib.status().unwrap().version, v);
+}
+
+#[test]
+fn a_changed_file_moves_to_its_new_album() {
+    let m = Music::new();
+    let p = m.track("A/B/1.flac", "Old", "A", "t", 1);
+    let lib = m.scanned();
+    let v = lib.status().unwrap().version;
+    retag(&p, &[(ItemKey::AlbumTitle, "A much longer new name"), (ItemKey::AlbumArtist, "Z")]);
+    fs::File::options().write(true).open(&p).unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(lib.scan().unwrap().updated, 1);
+    assert_eq!(names(&all_albums(&lib)), ["A much longer new name"]);
+    assert_eq!(artist_names(&lib), ["Z"]);
+    assert_ne!(lib.status().unwrap().version, v);
+}
+
+#[test]
+fn a_deleted_file_takes_its_album_and_artist_with_it() {
+    let m = Music::new();
+    let p = m.track("A/B/1.flac", "B", "A", "t", 1);
+    m.track("C/D/1.flac", "D", "C", "t", 1);
+    let lib = m.scanned();
+    fs::remove_file(p).unwrap();
+    assert_eq!(lib.scan().unwrap().removed, 1);
+    assert_eq!(names(&all_albums(&lib)), ["D"]);
+    assert_eq!(artist_names(&lib), ["C"]);
+    assert!(lib.tracks(&TrackQuery { text: Some("B".into()), ..Default::default() }).unwrap().is_empty());
+}
+
+/// Network shares are linked into the music folder. When one is not mounted its
+/// link leads nowhere or to an empty folder; that is not a deleted collection.
+#[test]
+fn an_unmounted_share_keeps_its_songs() {
+    let m = Music::new();
+    let share = m.tmp.path().join("share");
+    fs::create_dir(&share).unwrap();
+    m.track("tmp.flac", "B", "A", "t", 1);
+    fs::rename(m.dir().join("tmp.flac"), share.join("1.flac")).unwrap();
+    std::os::unix::fs::symlink(&share, m.dir().join("nas")).unwrap();
+    let lib = m.scanned();
+    assert_eq!(lib.status().unwrap().tracks, 1);
+
+    fs::rename(share.join("1.flac"), m.tmp.path().join("away.flac")).unwrap();
+    let r = lib.scan().unwrap();
+    assert_eq!((r.removed, r.unavailable.clone()), (0, vec!["nas".to_string()]), "empty mount point");
+    fs::remove_dir(&share).unwrap();
+    assert_eq!(lib.scan().unwrap().removed, 0, "dangling link");
+    assert_eq!(lib.status().unwrap().tracks, 1);
+
+    fs::remove_file(m.dir().join("nas")).unwrap();
+    assert_eq!(lib.scan().unwrap().removed, 1, "the link itself was removed");
+}
+
+#[test]
+fn a_missing_music_folder_is_an_error_and_deletes_nothing() {
+    let m = Music::new();
+    m.track("A/B/1.flac", "B", "A", "t", 1);
+    let lib = m.scanned();
+    fs::rename(m.dir(), m.tmp.path().join("elsewhere")).unwrap();
+    assert!(lib.scan().is_err());
+    assert_eq!(lib.status().unwrap().tracks, 1);
+}
+
+#[test]
+fn a_link_back_to_its_own_folder_ends() {
+    let m = Music::new();
+    m.track("A/B/1.flac", "B", "A", "t", 1);
+    std::os::unix::fs::symlink(m.dir(), m.dir().join("A/loop")).unwrap();
+    assert_eq!(m.scanned().status().unwrap().tracks, 1);
+}
+
+#[test]
+fn lists_are_sorted_without_regard_to_case_or_accents_and_can_be_paged() {
+    let m = Music::new();
+    for (i, n) in ["zebra", "Élan", "apple", "Mango"].iter().enumerate() {
+        m.track(&format!("{i}/1.flac"), n, "X", "t", 1);
+    }
+    let lib = m.scanned();
+    assert_eq!(names(&all_albums(&lib)), ["apple", "Élan", "Mango", "zebra"]);
+    let page = lib.albums(&AlbumQuery { page: Page { offset: 1, limit: Some(2) }, ..Default::default() }).unwrap();
+    assert_eq!(names(&page), ["Élan", "Mango"]);
+}
+
+#[test]
+fn text_filters_ignore_case_and_accents() {
+    let m = Music::new();
+    m.track("1/1.flac", "Homogenic", "Björk", "Jóga", 1);
+    m.track("2/1.flac", "100% Pure", "Other", "Thing", 1);
+    let lib = m.scanned();
+    let q = |t: &str| lib.albums(&AlbumQuery { text: Some(t.into()), ..Default::default() }).unwrap();
+    assert_eq!(names(&q("bjork")), ["Homogenic"]);
+    assert_eq!(names(&q("GENIC")), ["Homogenic"]);
+    assert_eq!(names(&q("0%")), ["100% Pure"], "% is an ordinary character");
+    let t = |t: &str| lib.tracks(&TrackQuery { text: Some(t.into()), ..Default::default() }).unwrap().len();
+    assert_eq!(t("joga"), 1);
+    assert_eq!(t("jo bjo"), 1, "every word may be the start of a word");
+    assert_eq!(t("\"' OR *"), 0, "query syntax is not interpreted");
+}
+
+#[test]
+fn albums_are_found_by_artist_and_by_exact_name() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "Simon & Garfunkel", "t", 1);
+    m.track("2/1.flac", "Two", "Simon", "t", 1);
+    let lib = m.scanned();
+    let simon = lib.artists(&ArtistQuery { name: Some("Simon".into()), ..Default::default() }).unwrap();
+    assert_eq!(simon[0].album_count, 2);
+    let by_id = lib.albums(&AlbumQuery { artist: Some(simon[0].id), ..Default::default() }).unwrap();
+    assert_eq!(names(&by_id), ["One", "Two"]);
+    let exact = lib.albums(&AlbumQuery { name: Some("Two".into()), artist_name: Some("Simon".into()), ..Default::default() }).unwrap();
+    assert_eq!(names(&exact), ["Two"]);
+}
+
+#[test]
+fn genres_are_counted_and_filter_albums() {
+    let m = Music::new();
+    for (i, g) in ["Rock", "Rock; Pop", "Jazz"].iter().enumerate() {
+        m.song(&format!("{i}/1.flac"), &[(ItemKey::AlbumTitle, &format!("A{i}")), (ItemKey::Genre, g)]);
+    }
+    let lib = m.scanned();
+    let g: Vec<_> = lib.genres().unwrap().into_iter().map(|g| (g.name, g.albums)).collect();
+    assert_eq!(g, [("Jazz".to_string(), 1), ("Pop".to_string(), 1), ("Rock".to_string(), 2)]);
+    let q = AlbumQuery { genres: vec!["Pop".into(), "Jazz".into()], ..Default::default() };
+    assert_eq!(names(&lib.albums(&q).unwrap()), ["A1", "A2"]);
+}
+
+#[test]
+fn a_split_claim_rejoins_a_wrongly_split_artist_and_survives_a_rescan() {
+    let m = Music::new();
+    let p = m.track("1/1.flac", "Tarkus", "Emerson, Lake & Palmer", "t", 1);
+    let lib = m.scanned();
+    assert_eq!(artist_names(&lib), ["Emerson", "Lake", "Palmer"]);
+
+    let elp = "Emerson, Lake & Palmer";
+    let batch = EnrichmentBatch {
+        artists: vec![ArtistSummary { split_into: Some(vec![elp.into()]), mbid: vec!["m1".into()], ..summary(elp) }],
+        ..Default::default()
+    };
+    let applied = lib.apply(&batch).unwrap();
+    assert_eq!((applied.albums, applied.artists), (1, 5), "one created, three removed, one enriched");
+    let a = lib.artists(&ArtistQuery::default()).unwrap();
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].name, elp);
+    assert_eq!(a[0].metadata.as_ref().unwrap().mbid, ["m1"]);
+
+    fs::File::options().write(true).open(&p).unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(lib.scan().unwrap().updated, 1);
+    let a = lib.artists(&ArtistQuery::default()).unwrap();
+    assert_eq!((a.len(), a[0].metadata.as_ref().unwrap().mbid.len()), (1, 1));
+}
+
+#[test]
+fn a_malformed_split_claim_is_refused_whole() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "A & B", "t", 1);
+    let lib = m.scanned();
+    let v = lib.status().unwrap().version;
+    for parts in [vec!["".to_string(), "Simon".into()], vec!["x".repeat(257)], (0..33).map(|i| i.to_string()).collect(), vec![]] {
+        let batch = EnrichmentBatch { artists: vec![ArtistSummary { split_into: Some(parts), ..summary("A & B") }], ..Default::default() };
+        lib.apply(&batch).unwrap();
+    }
+    assert_eq!(artist_names(&lib), ["A", "B"]);
+    assert_eq!(lib.status().unwrap().version, v);
+}
+
+#[test]
+fn enrichment_replaces_what_was_there_and_moves_the_version_only_on_a_change() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "A", "t", 1);
+    let lib = m.scanned();
+    let id = all_albums(&lib)[0].id;
+    let batch = EnrichmentBatch {
+        artists: vec![ArtistSummary { biography: Some("bio".into()), thumb_url: vec!["u".into()], genres: vec!["Dub".into()], ..summary("A") }, summary("Unknown")],
+        albums: vec![AlbumGenres { id, genres: vec!["Ska".into()] }],
+        ..Default::default()
+    };
+    let v0 = lib.status().unwrap().version;
+    let applied = lib.apply(&batch).unwrap();
+    assert_eq!((applied.artists, applied.albums), (1, 1));
+    let v1 = lib.status().unwrap().version;
+    assert_ne!(v0, v1);
+    assert_eq!(applied.library_version, v1);
+    assert_eq!(all_albums(&lib)[0].genres, ["Ska"]);
+    let by_genre = ArtistQuery { genres: vec!["Dub".into()], ..Default::default() };
+    assert_eq!(lib.artists(&by_genre).unwrap().len(), 1);
+
+    let again = lib.apply(&batch).unwrap();
+    assert_eq!((again.artists, again.albums), (0, 0));
+    assert_eq!(lib.status().unwrap().version, v1);
+
+    lib.apply(&EnrichmentBatch { artists: vec![summary("A")], ..Default::default() }).unwrap();
+    let a = &lib.artists(&ArtistQuery::default()).unwrap()[0];
+    assert_eq!(a.metadata.as_ref().unwrap().biography, None);
+
+    lib.apply(&EnrichmentBatch { artists: vec![ArtistSummary { is_multi: true, ..summary("A") }], ..Default::default() }).unwrap();
+    let a = &lib.artists(&ArtistQuery::default()).unwrap()[0];
+    assert!(a.is_multi && a.metadata.is_none());
+}
+
+#[test]
+fn a_batch_for_another_generation_is_refused() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "A", "t", 1);
+    let lib = m.scanned();
+    let generation = lib.status().unwrap().generation;
+    let mut batch = EnrichmentBatch { library_generation: Some("other".into()), artists: vec![ArtistSummary { mbid: vec!["m".into()], ..summary("A") }], ..Default::default() };
+    match lib.apply(&batch) {
+        Err(ApplyError::Stale { current }) => assert_eq!(current, generation),
+        other => panic!("{other:?}"),
+    }
+    batch.library_generation = Some(generation);
+    assert_eq!(lib.apply(&batch).unwrap().artists, 1);
+}
+
+#[test]
+fn the_version_and_generation_survive_a_restart() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "A", "t", 1);
+    let before = m.scanned().status().unwrap();
+    let after = m.open().status().unwrap();
+    assert_eq!((before.version, before.generation), (after.version, after.generation));
+}
+
+#[test]
+fn a_damaged_database_is_put_aside_and_rebuilt() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "A", "t", 1);
+    fs::write(m.tmp.path().join("library.db"), vec![7u8; 9000]).unwrap();
+    let lib = m.scanned();
+    assert_eq!(lib.status().unwrap().tracks, 1);
+    assert!(m.tmp.path().join("library.db.broken").exists());
+}
+
+#[test]
+fn a_cover_comes_from_the_folder_first_then_from_the_file() {
+    let m = Music::new();
+    m.track("1/1.flac", "Folder", "A", "t", 1);
+    fs::write(m.dir().join("1/Folder.JPG"), b"\xff\xd8\xfffolder").unwrap();
+    fs::create_dir(m.dir().join("2")).unwrap();
+    fs::copy(fixture("tone.mp3"), m.dir().join("2/1.mp3")).unwrap();
+    m.track("3/1.flac", "None", "A", "t", 1);
+    let lib = m.scanned();
+    let id = |n: &str| all_albums(&lib).into_iter().find(|a| a.name == n).unwrap().id;
+    let c = lib.album_cover(id("Folder")).unwrap().unwrap();
+    assert_eq!((c.mime.as_str(), &c.data[..]), ("image/jpeg", &b"\xff\xd8\xfffolder"[..]));
+    let c = lib.album_cover(id("Tones")).unwrap().unwrap();
+    assert_eq!(c.data, fs::read(fixture("cover.jpg")).unwrap());
+    assert!(lib.album_cover(id("None")).unwrap().is_none());
+}
+
+#[test]
+fn a_scan_reports_progress_and_the_change() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "A", "t", 1);
+    let lib = m.open();
+    let mut rx = lib.subscribe();
+    lib.scan().unwrap();
+    let mut seen = vec![];
+    while let Ok(e) = rx.try_recv() { seen.push(e); }
+    assert!(matches!(seen.first(), Some(Event::Scan { running: true, .. })), "{seen:?}");
+    assert!(seen.iter().any(|e| matches!(e, Event::Changed { .. })));
+    assert!(matches!(seen.last(), Some(Event::Scan { running: false, .. })));
+}
+
+/// The threads of a scan feed each other. If the writer stops, all must.
+#[test]
+fn a_scan_that_cannot_write_ends_with_the_error() {
+    let m = Music::new();
+    for i in 0..1500 {
+        fs::write(m.dir().join(format!("{i}.wma")), b"").unwrap();
+    }
+    let lib = std::sync::Arc::new(m.open());
+    rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap()
+        .execute_batch("CREATE TRIGGER full BEFORE INSERT ON song BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let scanner = lib.clone();
+    std::thread::spawn(move || tx.send(scanner.scan().map_err(|e| e.to_string())));
+    let result = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the scan hangs");
+    assert!(result.unwrap_err().contains("disk full"));
+    assert!(!lib.is_scanning());
+}
