@@ -1,0 +1,76 @@
+# Library interface
+
+HTTP and JSON for programs on the same device, on `127.0.0.1:6601`
+(`--api`). There is no login, so it listens on loopback addresses only and
+answers only requests whose `Host` is `localhost`, `127.0.0.1` or `[::1]`.
+
+Ask for what you need when you need it. There is no reason to keep a copy.
+
+| Request | Answer |
+|---|---|
+| `GET /library` | counts, `scanning`, `version`, `generation` |
+| `GET /albums` | `{"version", "albums": [...]}`, by name, without tracks |
+| `GET /albums/{id}` | the album with its `tracks` in playing order |
+| `GET /artists`, `GET /artists/{id}` | album artists with `album_count` and `metadata` |
+| `GET /tracks`, `GET /tracks/{id}` | songs, by path |
+| `GET /genres` | genres with the number of albums |
+| `GET /albums/{id}/cover`, `GET /tracks/{id}/cover` | the image; 404 if there is none |
+| `POST /library/update` | 202; looks for new, changed and removed files |
+| `POST /enrichment` | stores details that were looked up elsewhere |
+| `GET /events` | WebSocket |
+
+## Filters
+
+All that are given have to match. An unknown parameter is an error (400).
+
+| List | Parameters |
+|---|---|
+| `/albums` | `artist` (id), `artist_name`, `name` (both exact), `genre`, `text` |
+| `/artists` | `name` (exact), `genre` (of the looked-up details), `text` |
+| `/tracks` | `album` (id), `path`, `text` |
+| all | `offset`, `limit` |
+
+`genre` may be repeated; one of them has to match. `text` ignores case and
+accents: for albums and artists it is any part of the name, for tracks every
+word is the start of a word in title, artist or album.
+
+## Ids
+
+Ids are strings and stay the same across rescans and new databases: an artist's
+comes from the name, an album's from album artist, name and folder. The id of a
+track is only good until the database is rebuilt; its `path` is the lasting name.
+
+## Has anything changed?
+
+- `version` changes with anything a client can see. It is also the `ETag` of
+  the lists: send it as `If-None-Match` and an unchanged list is a 304.
+- `generation` changes when the library was rebuilt from nothing, which loses
+  what was stored with `/enrichment`.
+
+Compare both for equality only. `/events` sends the current state first, then:
+
+```json
+{"type": "changed", "version": "...", "generation": "..."}
+{"type": "scan", "running": true, "done": 1500}
+```
+
+## Enrichment
+
+```json
+{
+  "library_generation": "...",
+  "artists": [{"name": "Emerson, Lake & Palmer", "split_into": ["Emerson, Lake & Palmer"],
+               "mbid": [], "is_multi": false, "genres": [], "thumb_url": [],
+               "banner_url": [], "biography": null, "biography_source": null}],
+  "albums": [{"id": "...", "genres": ["Progressive Rock"]}]
+}
+```
+
+- The fields of an artist replace what was stored. Unknown artists and albums
+  are skipped. Empty album genres change nothing.
+- `split_into` corrects how the album artist tagged as `name` was split. It is
+  kept for files added later. A malformed claim is ignored as a whole.
+- With a `library_generation` that is not current nothing is stored: 409.
+- The answer counts what changed and has the new `library_version`.
+
+Everything stored this way is kept apart from the file tags and survives scans.

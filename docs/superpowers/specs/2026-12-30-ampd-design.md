@@ -1,6 +1,6 @@
 # ampd: design
 
-Status: draft, waiting for the owner's approval
+Status: approved 2026-12-30
 
 Marks: **[decided]** by the owner, **[proposal]** filled in here and open to
 correction. Unmarked statements are facts, checked in code or by a test.
