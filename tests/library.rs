@@ -469,3 +469,23 @@ fn a_database_damaged_inside_is_rebuilt_at_the_next_start() {
     assert!(!lib.is_damaged());
     assert_eq!(lib.status().unwrap().tracks, 60);
 }
+
+/// Running out of stack would end the program, and again at the next scan.
+#[test]
+fn a_deeply_nested_file_does_not_stop_the_scan() {
+    let m = Music::new();
+    for (kind, extra) in [("moov", 0), ("trak", 0), ("udta", 0), ("meta", 4), ("ilst", 0), ("moof", 0)] {
+        let n = 50_000u32;
+        let mut file = b"\0\0\0\x10ftypM4A \0\0\0\0".to_vec();
+        for i in 0..n {
+            // The tags are looked for inside these three.
+            let kind = match i { 0 => "moov", 1 if kind != "trak" => "udta", 2 if kind == "ilst" => "meta", _ => kind };
+            file.extend(((n - i) * (8 + extra)).to_be_bytes());
+            file.extend(kind.as_bytes());
+            file.resize(file.len() + extra as usize, 0);
+        }
+        fs::write(m.dir().join(format!("{kind}.m4a")), file).unwrap();
+    }
+    m.track("a/1.flac", "Good", "X", "t", 1);
+    assert_eq!(m.scanned().status().unwrap().tracks, 7);
+}

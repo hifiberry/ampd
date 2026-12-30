@@ -17,6 +17,8 @@ struct Heard {
     paused: bool,
     fail: bool,
     drained: usize,
+    slow_drain: bool,
+    draining: bool,
     discarded: usize,
 }
 
@@ -59,7 +61,10 @@ impl Output for Recorder {
         Ok(())
     }
     fn discard(&mut self) { self.0.0.lock().unwrap().discarded += 1; }
-    fn drain(&mut self) { self.0.0.lock().unwrap().drained += 1; }
+    fn drain(&mut self) {
+        let slow = { let mut h = self.0.0.lock().unwrap(); h.draining = true; h.drained += 1; h.slow_drain };
+        if slow { std::thread::sleep(Duration::from_millis(200)); }
+    }
     fn close(&mut self) {}
 }
 
@@ -461,4 +466,82 @@ fn replay_gain_makes_songs_equally_loud() {
     let plain = loudness(Mode::Off);
     assert!((loudness(Mode::Track) / plain - 0.5).abs() < 0.001);
     assert!((loudness(Mode::Album) / plain - 2.0).abs() < 0.001, "no more than the peak allows");
+}
+
+/// Whatever a damaged file does to a decoder, the next song plays.
+#[test]
+fn a_decoder_that_fails_badly_costs_one_song() {
+    let (p, out) = player(&["damaged-frag.mp4", "tone.flac"]);
+    out.allow(ALL);
+    p.play(None).unwrap();
+    wait("the good song", || out.get(|h| h.samples.len()) >= SONG && p.status().state == State::Stop);
+    let out = Recorder::default();
+    let p = Player::new(Arc::new(|uri: &str, c: &Cancel| {
+        assert!(uri != "boom", "as a bug in a decoder does");
+        source::open(&fixture(""), uri, c)
+    }), Box::new(out.clone()));
+    p.edit(|q| q.insert(vec!["boom".into(), "tone.flac".into()], None)).unwrap();
+    out.allow(ALL);
+    p.play(None).unwrap();
+    wait("the good song", || out.get(|h| h.samples.len()) == SONG);
+}
+
+#[test]
+fn seeking_in_another_song_leaves_the_station() {
+    let (p, out) = player(&[&station(), "tone.flac"]);
+    out.allow(ALL);
+    p.play(None).unwrap();
+    wait("the station", || p.status().stream.is_some());
+    let id = p.queue(|q| q.items()[1].id);
+    p.seek(Some(id), 100).unwrap();
+    assert_eq!((position(&p), p.status().stream.is_none(), p.status().duration_ms), (Some(1), true, None));
+    wait("the end", || p.status().state == State::Stop);
+}
+
+/// Less sound than a station gathers before it starts, and then the end.
+#[test]
+fn a_short_stream_after_a_song_does_not_hang() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || for mut s in listener.incoming().flatten() {
+        use std::io::{Read, Write};
+        let _ = s.read(&mut [0; 1000]);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/aac\r\n\r\n");
+        let _ = s.write_all(&std::fs::read(fixture("tone.aac")).unwrap());
+        std::thread::sleep(Duration::from_millis(700));
+    });
+    let (p, out) = player(&["tone.flac", &url, "tone.wav"]);
+    out.allow(ALL);
+    p.play(None).unwrap();
+    // Asking for the status would wake nobody, but neither does it help.
+    wait("the last song", || p.status().state == State::Stop);
+    assert!(out.get(|h| h.samples.len()) >= 3 * SONG - 4096);
+}
+
+#[test]
+fn a_song_added_while_the_last_one_fades_out_plays() {
+    let (p, out) = player(&["tone.flac"]);
+    out.0.0.lock().unwrap().slow_drain = true;
+    out.allow(ALL);
+    p.play(None).unwrap();
+    wait("the end of the song", || out.get(|h| h.draining));
+    p.edit(|q| q.insert(vec!["tone.wav".into()], None)).unwrap();
+    wait("both", || out.get(|h| h.samples.len()) == 2 * SONG);
+    wait("the end", || p.status().state == State::Stop);
+}
+
+#[test]
+fn the_length_of_one_song_is_not_shown_for_another() {
+    let (p, out) = player(&["tone.flac", "tone.wav"]);
+    out.allow(4096 * 2);
+    p.play(None).unwrap();
+    wait("the length", || p.status().duration_ms == Some(500));
+    let (first, second) = p.queue(|q| (q.items()[0].id, q.items()[1].id));
+    // Stands still before the first sound, so what is shown is a guess.
+    out.0.0.lock().unwrap().allowed = 0;
+    p.seek(Some(first), 100).unwrap();
+    assert_eq!(p.status().duration_ms, Some(500));
+    p.seek(Some(second), 100).unwrap();
+    assert_eq!(p.status().duration_ms, None);
+    out.allow(ALL);
 }

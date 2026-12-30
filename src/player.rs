@@ -13,6 +13,7 @@ use crate::replay_gain::{self, Gains, Settings};
 use crate::source::{Cancel, Song, Tags};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -26,6 +27,8 @@ const AHEAD_MS: u64 = 3000;
 const STREAM_AHEAD_MS: u64 = 10_000;
 /// A station starts, and starts again after it ran dry, with this much.
 const STREAM_START_MS: u64 = 1500;
+/// Enough, whatever the format: 40 MB.
+const AHEAD_SAMPLES: usize = 10_000_000;
 /// Commands take effect between two pieces, so they are kept short.
 const PIECE_FRAMES: usize = 4096;
 
@@ -138,7 +141,7 @@ struct Inner {
     failures: usize,
     closing: bool,
     replay_gain: Settings,
-    played_ms: u64,
+    played_us: u64,
 }
 
 struct Shared {
@@ -149,6 +152,10 @@ struct Shared {
 
 pub struct Player {
     shared: Arc<Shared>,
+}
+
+fn micros(samples: usize, format: Format) -> u64 {
+    samples as u64 * 1_000_000 / (u64::from(format.rate) * u64::from(format.channels)).max(1)
 }
 
 impl Shared {
@@ -187,7 +194,7 @@ impl Inner {
     /// A station has not enough sound yet to start with.
     fn gathers(&mut self) -> bool {
         let Some(play) = self.gathering else { return false };
-        let done = self.decoded == Some(play) || self.buffered_ms() >= STREAM_START_MS
+        let done = self.decoded == Some(play) || self.buffered_ms() >= STREAM_START_MS || self.buffered_samples() >= AHEAD_SAMPLES
             // What plays before it goes on.
             || matches!(self.pieces.front(), Some(Piece::Sound { play: p, .. } | Piece::Failed { play: p, .. }) if *p != play);
         if done && self.pieces.front().is_some_and(|p| matches!(p, Piece::Sound { play: p, .. } if *p == play)) {
@@ -266,9 +273,14 @@ impl Inner {
 
     fn buffered_ms(&self) -> u64 {
         self.pieces.iter().map(|p| match p {
-            Piece::Sound { format, samples, .. } => samples.len() as u64 * 1000 / u64::from(format.rate * format.channels),
+            // Some streams come in pieces much shorter than a millisecond.
+            Piece::Sound { format, samples, .. } => micros(samples.len(), *format),
             _ => 0,
-        }).sum()
+        }).sum::<u64>() / 1000
+    }
+
+    fn buffered_samples(&self) -> usize {
+        self.pieces.iter().map(|p| if let Piece::Sound { samples, .. } = p { samples.len() } else { 0 }).sum()
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -309,7 +321,7 @@ impl Player {
                 failures: 0,
                 closing: false,
                 replay_gain: Settings::default(),
-                played_ms: 0,
+                played_us: 0,
             }),
             wake: Condvar::new(),
             changes: broadcast::channel(256).0,
@@ -429,13 +441,14 @@ impl Player {
     pub fn seek(&self, id: Option<u32>, to_ms: u64) -> queue::Result<()> {
         self.act(|inner| {
             let id = id.or(inner.current_id()).ok_or(queue::Error::NoSuchId)?;
-            if inner.current_id() != Some(id) {
-                inner.queue.select(id)?;
-            }
-            if inner.current_id() == Some(id) && inner.heard.tags.is_some() {
+            let same = inner.current_id() == Some(id);
+            if same && inner.heard.tags.is_some() {
                 return Err(queue::Error::NotSeekable);
             }
-            let duration = inner.heard.duration_ms;
+            if !same {
+                inner.queue.select(id)?;
+            }
+            let duration = inner.heard.duration_ms.filter(|_| same);
             inner.start(id, to_ms);
             inner.heard.duration_ms = duration;
             if inner.state == State::Stop {
@@ -457,7 +470,7 @@ impl Player {
 
     /// How long sound was played since the start.
     pub fn played_ms(&self) -> u64 {
-        self.shared.lock().played_ms
+        self.shared.lock().played_us / 1000
     }
 
     pub fn clear_error(&self) {
@@ -525,6 +538,12 @@ struct Source {
     frames: u64,
 }
 
+/// Decoders take apart what others wrote, and some of it is damaged in ways
+/// their authors did not think of. That must cost one song, not the player.
+fn guarded<T>(f: impl FnOnce() -> decode::Result<T>) -> decode::Result<T> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(decode::Error::Read("the decoder failed".into())))
+}
+
 enum Job {
     Open(Target, Cancel),
     Decode,
@@ -557,7 +576,7 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
                     Some(_) => AHEAD_MS,
                     None => 0,
                 };
-                if inner.buffered_ms() < ahead {
+                if inner.buffered_ms() < ahead && inner.buffered_samples() < AHEAD_SAMPLES {
                     break Job::Decode;
                 }
                 inner = shared.wait(inner);
@@ -566,7 +585,8 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
 
         let failed = match todo {
             Job::Open(mut target, cancel) => {
-                let opened = open(&target.uri, &cancel).and_then(|mut song| {
+                let opened = guarded(|| {
+                    let mut song = open(&target.uri, &cancel)?;
                     // A station plays what it plays now.
                     if song.stream.is_some() {
                         target.from_ms = 0;
@@ -589,7 +609,7 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
             }
             Job::Decode => {
                 let Some(s) = &mut source else { continue };
-                match s.song.decoder.next() {
+                match guarded(|| s.song.decoder.next()) {
                     Ok(Some(block)) => {
                         let pieces = cut(s, block);
                         let mut inner = shared.lock();
@@ -606,6 +626,8 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
                         let mut inner = shared.lock();
                         if inner.job == job {
                             inner.decoded = Some(play);
+                            // Nothing more to wait for, if it gathers.
+                            shared.wake.notify_all();
                         }
                         continue;
                     }
@@ -742,7 +764,8 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
             Todo::Play(Piece::End, _) => {
                 output.drain();
                 let mut inner = shared.lock();
-                if inner.epoch != epoch {
+                // A song may have been added meanwhile.
+                if inner.epoch != epoch || inner.ahead != Ahead::End {
                     continue;
                 }
                 let version = inner.queue.version();
@@ -778,7 +801,7 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                 })();
                 let mut inner = shared.lock();
                 if result.is_ok() {
-                    inner.played_ms += samples.len() as u64 * 1000 / u64::from((format.rate * format.channels).max(1));
+                    inner.played_us += micros(samples.len(), format);
                 }
                 if inner.epoch != epoch {
                     continue;
@@ -821,5 +844,18 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rounded to milliseconds these would be nothing, and pile up for ever.
+    #[test]
+    fn short_pieces_count_as_sound() {
+        let format = Format { rate: 192_000, channels: 2, bits: 24 };
+        assert_eq!(micros(48, format), 125);
+        assert_eq!(micros(384_000, format), 1_000_000);
     }
 }

@@ -36,6 +36,9 @@ fn reply(s: &mut TcpStream, headers: &str, body: &[u8]) {
     let _ = s.write_all(body);
 }
 fn gone(s: &mut TcpStream) {
+    let _ = s.write_all(b"HTTP/1.1 410 Gone\r\n\r\n");
+}
+fn missing(s: &mut TcpStream) {
     let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n");
 }
 fn open(url: &str) -> Result<Song, Error> {
@@ -48,7 +51,7 @@ fn frames(song: &mut Song) -> usize {
             Ok(Some(b)) => n += b.samples.len() / b.format.channels as usize,
             Ok(None) => return n,
             // How a station ends that does not answer any more.
-            Err(e) if song.stream.is_some() && e.to_string().contains("404") => return n,
+            Err(e) if song.stream.is_some() && e.to_string().contains("410") => return n,
             Err(e) => panic!("{e}"),
         }
     }
@@ -211,4 +214,214 @@ fn hls_with_transport_streams() {
 fn hls_with_fragmented_mp4_and_with_encryption() {
     assert!(frames(&mut open(&hls("mp4")).unwrap()) >= 22050);
     assert!(open(&hls("encrypted")).err().unwrap().to_string().contains("encrypted"));
+}
+
+const AAC: &str = "Content-Type: audio/aac\r\nicy-name: X\r\n";
+
+/// Reads for a while. Returns the frames, and how it ended if it did.
+fn listen(song: &mut Song, most: Duration) -> (usize, Option<String>) {
+    let (start, mut n) = (Instant::now(), 0);
+    while start.elapsed() < most {
+        match song.decoder.next() {
+            Ok(Some(b)) => n += b.samples.len() / b.format.channels as usize,
+            Ok(None) => return (n, Some("the end".into())),
+            Err(e) => return (n, Some(e.to_string())),
+        }
+    }
+    (n, None)
+}
+
+/// A station whose source comes back is not there for a moment.
+#[test]
+fn a_station_may_be_missing_for_a_moment() {
+    for status in ["404 Not Found", "503 Service Unavailable"] {
+        let url = serve(move |s, _, _, n| match n {
+            1 => { let _ = s.write_all(format!("HTTP/1.1 {status}\r\n\r\n").as_bytes()); }
+            3 => gone(s),
+            _ => reply(s, AAC, &fixture("tone.aac")),
+        });
+        assert!(frames(&mut open(&url).unwrap()) >= 2 * 22050 - 4096, "{status}");
+    }
+}
+
+#[test]
+fn a_station_that_has_nothing_to_say_is_given_up() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let url = serve(move |s, _, _, n| {
+        count.fetch_add(1, Ordering::SeqCst);
+        reply(s, AAC, if n == 0 { fixture("tone.aac") } else { vec![] }.as_slice());
+    });
+    let mut song = open(&url).unwrap();
+    let reader = std::thread::spawn(move || listen(&mut song, Duration::from_secs(3)));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(calls.load(Ordering::SeqCst) <= 4, "called {} times in 3 s", calls.load(Ordering::SeqCst));
+    drop(reader);
+}
+
+/// Without a length the end can look like a lost line.
+#[test]
+fn a_file_without_a_clean_end_is_not_played_for_ever() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let url = serve(move |s, _, _, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let body = fixture("tone.aac");
+        let mut out = format!("{:x}\r\n", body.len()).into_bytes();
+        out.extend(body);
+        out.extend(b"\r\n");
+        reply(s, "Transfer-Encoding: chunked\r\nContent-Type: audio/aac\r\n", &out);
+    });
+    let (n, end) = listen(&mut open(&url).unwrap(), Duration::from_secs(3));
+    assert!(end.is_some() && n >= 20000, "{n} {end:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_file_goes_on_after_the_server_was_away() {
+    let body = {
+        let mut wav = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.wav")).unwrap();
+        let sound: Vec<u8> = wav[wav.len() - 40000..].to_vec();
+        (0..60).for_each(|_| wav.extend(&sound));
+        let (all, at) = (wav.len(), wav.windows(4).position(|w| w == b"data").unwrap());
+        wav[4..8].copy_from_slice(&(all as u32 - 8).to_le_bytes());
+        wav[at + 4..at + 8].copy_from_slice(&((all - at - 8) as u32).to_le_bytes());
+        wav
+    };
+    let whole = body.clone();
+    let away = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let url = serve(move |s, _, headers, _| {
+        let from = headers.iter().find_map(|h| h.to_ascii_lowercase().strip_prefix("range: bytes=")?.trim_end_matches('-').parse::<usize>().ok()).unwrap_or(0);
+        let since = *away.lock().unwrap();
+        if since.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
+            let _ = s.write_all(b"HTTP/1.1 503 Busy\r\n\r\n");
+            return;
+        }
+        let part = &whole[from..];
+        let _ = s.write_all(format!("HTTP/1.1 {}\r\nAccept-Ranges: bytes\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+            if from > 0 { "206 Partial Content" } else { "200 OK" }, part.len()).as_bytes());
+        if since.is_none() && from > 0 || since.is_none() && part.len() == whole.len() {
+            let _ = s.write_all(&part[..part.len().min(300_000)]);
+            *away.lock().unwrap() = Some(Instant::now());
+        } else {
+            let _ = s.write_all(part);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.wav"), &body).unwrap();
+    let want = frames(&mut source::open(dir.path(), "a.wav", &Cancel::default()).unwrap());
+    assert_eq!(listen(&mut open(&url).unwrap(), Duration::from_secs(8)), (want, Some("the end".into())));
+}
+
+/// A line cut in the middle of a frame goes on in the middle of another.
+#[test]
+fn a_station_survives_a_cut_anywhere() {
+    let ends: Vec<_> = (0..100).map(|cut| std::thread::spawn(move || {
+        let url = serve(move |s, _, _, n| {
+            let body = fixture("tone.aac");
+            match n {
+                0 => reply(s, AAC, &body[..body.len() / 2]),
+                1 => reply(s, AAC, &body[100 + cut * 7..]),
+                _ => gone(s),
+            }
+        });
+        listen(&mut open(&url).unwrap(), Duration::from_secs(4)).1.unwrap_or_default()
+    })).collect();
+    for (cut, end) in ends.into_iter().enumerate() {
+        let end = end.join().unwrap();
+        assert!(end.contains("410"), "cut {cut}: {end}");
+    }
+}
+
+/// `list` gives the first and the last number for the n-th playlist.
+fn moving_hls(list: impl Fn(usize) -> (usize, usize) + Send + Sync + 'static, lost: usize) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let log = Arc::new(std::sync::Mutex::new(vec![]));
+    let (seen, lists) = (log.clone(), AtomicUsize::new(0));
+    let url = serve(move |s, path, _, _| {
+        if path == "/l.m3u8" {
+            let (first, last) = list(lists.fetch_add(1, Ordering::SeqCst));
+            let mut text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
+            (first..=last).for_each(|i| text += &format!("#EXTINF:0.5,\n/s{i}.ts\n"));
+            return reply(s, "", text.as_bytes());
+        }
+        seen.lock().unwrap().push(path.to_string());
+        if path == format!("/s{lost}.ts") { missing(s) } else { reply(s, "", &fixture("tone.ts")) }
+    });
+    (url + "/l.m3u8", log)
+}
+
+#[test]
+fn hls_goes_on_after_a_missing_file() {
+    let (url, log) = moving_hls(|n| (n, n + 4), 5);
+    let (_, end) = listen(&mut open(&url).unwrap(), Duration::from_secs(5));
+    assert_eq!(end, None);
+    assert!(log.lock().unwrap().iter().any(|p| p == "/s7.ts"), "{log:?}");
+}
+
+#[test]
+fn hls_does_not_jump_back_for_an_old_playlist() {
+    let (url, log) = moving_hls(|n| if n == 2 { (80, 100) } else { (82 + n, 102 + n) }, 0);
+    listen(&mut open(&url).unwrap(), Duration::from_secs(3));
+    let log = log.lock().unwrap();
+    assert!(log.len() > 4 && log.windows(2).all(|w| w[0] < w[1]), "{log:?}");
+    // But a station that counts anew is followed.
+    drop(log);
+    let (url, log) = moving_hls(|n| if n < 2 { (900 + n, 904 + n) } else { (n, n + 4) }, 0);
+    listen(&mut open(&url).unwrap(), Duration::from_secs(3));
+    assert_eq!(log.lock().unwrap().iter().filter(|p| p.len() < 7).min().map(String::as_str), Some("/s4.ts"), "{log:?}");
+}
+
+/// The next station needs the line and the memory.
+#[test]
+fn a_slow_hls_file_is_not_loaded_after_leaving() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let url = serve(move |s, path, _, _| match path {
+        "/l.m3u8" => reply(s, "", b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n"),
+        "/a.ts" => reply(s, "", &fixture("tone.ts")),
+        _ => {
+            reply(s, "", b"");
+            while s.write_all(&[0x47; 1000]).is_ok() {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    });
+    let song = open(&format!("{url}/l.m3u8")).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(song);
+    std::thread::sleep(Duration::from_millis(300));
+    let before = sent.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(before > 0 && sent.load(Ordering::SeqCst) == before);
+}
+
+/// A recording has no newer files to go on with, only later ones.
+#[test]
+fn hls_leaves_out_a_file_that_is_never_there() {
+    let url = serve(|s, path, _, _| match path {
+        "/l.m3u8" => reply(s, "", b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nlost.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n"),
+        "/lost.ts" => missing(s),
+        _ => reply(s, "", &fixture("tone.ts")),
+    });
+    let one = frames(&mut open_file("tone.aac"));
+    let (n, end) = listen(&mut open(&format!("{url}/l.m3u8")).unwrap(), Duration::from_secs(5));
+    assert!(end.as_deref() == Some("the end") && n.abs_diff(2 * one) <= 2 * 1024, "{n} {end:?}");
+}
+
+#[test]
+fn a_station_that_sends_only_empty_lines_is_called_again() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let url = serve(move |s, _, _, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let body = fixture("tone.aac");
+        reply(s, "Transfer-Encoding: chunked\r\nContent-Type: audio/aac\r\nicy-name: X\r\n", format!("{:x}\r\n", body.len()).as_bytes());
+        let _ = s.write_all(&body);
+        while s.write_all(&b"\r\n".repeat(1000)).is_ok() {}
+    });
+    let song = open(&url).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    drop(song);
 }
