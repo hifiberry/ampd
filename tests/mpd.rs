@@ -373,3 +373,38 @@ fn a_client_that_sends_nonsense_is_cut_off() {
     assert!(rest.len() < 200);
     assert_eq!(Raw::new(&d).ask("ping"), Vec::<String>::new());
 }
+
+#[test]
+fn folders_with_similar_names_and_songs_without_album_artist() {
+    let m = Music::new();
+    m.track("abba/1.flac", "A", "ABBA", "One", 1);
+    m.track("abba-live/2.flac", "B", "ABBA", "Two", 1);
+    m.song("3.flac", &[(ItemKey::TrackTitle, "Three"), (ItemKey::TrackArtist, "Solo")]);
+    let d = start(m, Access::default(), None);
+    let mut c = Raw::new(&d);
+    assert_eq!(c.get(r#"find "(base 'abba')""#, "file"), ["abba/1.flac"]);
+    assert_eq!(c.get("listall abba", "file"), ["abba/1.flac"]);
+    assert_eq!(c.get("lsinfo", "directory"), ["abba", "abba-live"]);
+    assert_eq!(c.get("find albumartist Solo", "file"), ["3.flac"]);
+    assert_eq!(c.get(r#"find "(album != 'A')""#, "file"), ["3.flac", "abba-live/2.flac"]);
+}
+
+#[test]
+fn places_relative_to_the_current_song() {
+    let d = daemon();
+    let mut c = Raw::new(&d);
+    c.ask("add abba");
+    c.ask("add mix");
+    c.ask("add untagged.flac");
+    let ids = |c: &mut Raw| c.get("playlistinfo", "Id").join("");
+    c.ask("play 2");
+    c.ask("move 0 +0");
+    assert_eq!(ids(&mut c), "2314", "right after the current song");
+    c.ask("move 3 -0");
+    assert_eq!(ids(&mut c), "2431", "right before it");
+    c.ask("move 0 -0");
+    assert_eq!(ids(&mut c), "4231");
+    assert!(c.ask("move 2 +0")[0].starts_with("ACK [2@0] {move}"), "a song has no place relative to itself");
+    assert_eq!(c.ask("addid mix/3.flac +1"), ["Id: 5"]);
+    assert_eq!(ids(&mut c), "42315");
+}

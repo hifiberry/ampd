@@ -114,6 +114,15 @@ fn after(folder: &str) -> String {
 }
 
 impl Filter {
+    /// An index leads to the songs.
+    fn by_album(&self) -> bool {
+        match self {
+            Filter::And(all) => all.iter().any(Filter::by_album),
+            Filter::Tag { tag: Some(Tag::Album), kind: Match::Equals, value, fold: false } => !value.is_empty(),
+            _ => false,
+        }
+    }
+
     fn sql(&self, out: &mut String, args: &mut Vec<Value>) {
         match self {
             Filter::And(all) if all.is_empty() => out.push('1'),
@@ -140,7 +149,7 @@ impl Filter {
                 args.push(Value::Text(value.clone()));
             }
             Filter::Tag { tag: Some(Tag::Album), kind: Match::Equals, value, fold: false } if !value.is_empty() => {
-                out.push_str("(coalesce(album_id, 0) IN (SELECT id FROM album WHERE sort = ? AND name = ?))");
+                out.push_str("(album_id IS NOT NULL AND album_id IN (SELECT id FROM album WHERE sort = ? AND name = ?))");
                 args.extend([fold(value), value.clone()].map(Value::Text));
             }
             Filter::Tag { tag: Some(tag), kind, value, fold: folded } => {
@@ -188,6 +197,9 @@ impl Library {
         let (mut sql, mut args) = (format!("{TRACK} WHERE "), Vec::new());
         filter.sql(&mut sql, &mut args);
         let key = match sort {
+            // The plus keeps SQLite from reading the whole library in order of
+            // the path when the album leads to a few songs.
+            Sort::Path if filter.by_album() => "+path".to_string(),
             Sort::Path => "path".to_string(),
             Sort::Modified => "mtime".to_string(),
             Sort::Tag(Tag::Track) => "track".to_string(),
@@ -284,7 +296,7 @@ impl Library {
                     Some((name, _)) => {
                         let name = format!("{prefix}{name}");
                         from = after(&name);
-                        folders.push(Entry::Folder(name));
+                        folders.push(name);
                     }
                     None => {
                         from = format!("{path}\u{1}");
@@ -292,7 +304,9 @@ impl Library {
                     }
                 }
             }
-            songs.append(&mut folders);
+            // Found in the order of "name/", which is another one.
+            folders.sort_unstable();
+            songs.extend(folders.into_iter().map(Entry::Folder));
             Ok((!songs.is_empty() || folder.is_empty()).then_some(songs))
         })
     }

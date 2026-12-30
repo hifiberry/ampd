@@ -17,6 +17,7 @@ struct Heard {
     paused: bool,
     fail: bool,
     drained: usize,
+    discarded: usize,
 }
 
 /// Records what is played, and blocks when the test has not allowed more.
@@ -57,7 +58,7 @@ impl Output for Recorder {
         self.0.0.lock().unwrap().paused = pause;
         Ok(())
     }
-    fn discard(&mut self) {}
+    fn discard(&mut self) { self.0.0.lock().unwrap().discarded += 1; }
     fn drain(&mut self) { self.0.0.lock().unwrap().drained += 1; }
     fn close(&mut self) {}
 }
@@ -150,8 +151,13 @@ fn seeking_moves_the_elapsed_time_at_once() {
     let (p, out) = player(&["tone.flac"]);
     out.allow(0);
     p.play(None).unwrap();
+    wait("the first piece to be written", || !out.get(|h| h.opened.is_empty()));
+    let discarded = out.get(|h| h.discarded);
     p.seek(None, 300).unwrap();
     assert_eq!(p.status().elapsed_ms, 300);
+    out.allow(4096);
+    wait("the device to forget the old sound", || out.get(|h| h.discarded) > discarded);
+    assert!(p.status().elapsed_ms >= 300, "the old piece moved the time back");
     out.allow(ALL);
     wait("the end", || p.status().state == State::Stop);
     assert!(out.get(|h| h.samples.len()) <= SONG * 2 / 5 + 4096);
@@ -276,4 +282,104 @@ fn previous_stop_and_play_by_id() {
     assert_eq!((p.status().state, p.status().elapsed_ms), (State::Stop, 0));
     assert_eq!(position(&p), Some(0), "stop remembers the song");
     assert!(p.play(Some(999)).is_err());
+}
+
+#[test]
+fn a_restart_goes_on_where_it_was() {
+    let (p, out) = player(&["tone.flac", "tone.wav", "tone.m4a"]);
+    out.allow(0);
+    let second = p.queue(|q| q.items()[1].id);
+    p.edit(|q| { q.set_modes(Modes { repeat: true, single: Mode::Oneshot, ..Default::default() }); Ok(()) }).unwrap();
+    p.seek(Some(second), 300).unwrap();
+    p.pause(true);
+    let text = serde_json::to_string(&p.save()).unwrap();
+
+    let (p, out) = player(&[]);
+    p.restore(serde_json::from_str(&text).unwrap());
+    let s = p.status();
+    assert_eq!((s.state, s.song.unwrap().0, s.elapsed_ms, s.queue_length), (State::Pause, 1, 300, 3));
+    assert_eq!((s.modes.repeat, s.modes.single), (true, Mode::Oneshot));
+    out.allow(ALL);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(out.get(|h| h.samples.len()), 0, "paused stays paused");
+    p.edit(|q| { q.set_modes(Modes::default()); Ok(()) }).unwrap();
+    p.pause(false);
+    wait("the end", || p.status().state == State::Stop);
+    assert_eq!(out.get(|h| h.samples.len()), SONG * 2 / 5 + SONG);
+}
+
+#[test]
+fn a_stopped_queue_stays_stopped_after_a_restart() {
+    let (p, _out) = player(&["tone.flac", "tone.wav"]);
+    let saved = p.save();
+    let (p, _out) = player(&[]);
+    p.restore(saved);
+    assert_eq!((p.status().state, p.status().queue_length), (State::Stop, 2));
+}
+
+/// Whatever clients do in whatever order, the player neither hangs nor
+/// loses its way.
+#[test]
+fn a_storm_of_commands_leaves_a_working_player() {
+    use rand::{rngs::StdRng, RngExt, SeedableRng};
+    for seed in 0..8 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let (p, out) = player(&["tone.flac", "tone.opus", "missing.flac", "tone.wav", "tone.m4a"]);
+        out.allow(ALL);
+        for _ in 0..400 {
+            let len = p.queue(|q| q.items().len());
+            let at = rng.random_range(0..len + 1);
+            let id = p.queue(|q| q.items().get(at).map(|i| i.id));
+            match rng.random_range(0..14) {
+                0 | 1 => drop(p.play(id)),
+                2 => p.stop(),
+                3 => p.pause(rng.random_bool(0.5)),
+                4 => drop(p.next()),
+                5 => drop(p.previous()),
+                6 | 7 => drop(p.seek(id, rng.random_range(0..700))),
+                8 | 9 => drop(p.edit(|q| q.insert(vec!["tone.wav".into()], Some(at)))),
+                10 => drop(p.edit(|q| q.remove(at..at + 1))),
+                11 => drop(p.edit(|q| q.move_to(at..at + 1, 0))),
+                12 => {
+                    let one = |n| [Mode::Off, Mode::On, Mode::Oneshot][n];
+                    let modes = Modes { repeat: rng.random_bool(0.5), random: rng.random_bool(0.5),
+                        single: one(rng.random_range(0..3)), consume: one(rng.random_range(0..3)) };
+                    p.edit(|q| { q.set_modes(modes); Ok(()) }).unwrap();
+                }
+                _ => std::thread::sleep(Duration::from_micros(rng.random_range(0..3000))),
+            }
+            let s = p.status();
+            assert!(s.state == State::Stop || s.song.is_some(), "seed {seed}: playing nothing");
+        }
+        p.edit(|q| {
+            q.clear();
+            q.set_modes(Modes::default());
+            q.insert(vec!["tone.wav".into(), "tone.flac".into()], None)
+        }).unwrap();
+        let before = out.get(|h| h.samples.len());
+        p.play(None).unwrap();
+        wait(&format!("the end with seed {seed}"), || p.status().state == State::Stop);
+        let heard = out.get(|h| h.samples.len()) - before;
+        assert!((2 * SONG..=2 * SONG + 4096).contains(&heard), "seed {seed}: {heard}");
+    }
+}
+
+#[test]
+fn a_pause_does_not_move_the_time() {
+    let (p, _) = player(&[]);
+    let songs = p.save();
+    let p = Player::new(Arc::new(|uri: &str| Decoder::open(Box::new(File::open(fixture(uri)).unwrap()), Some("flac"))), Box::new(ampd::output::Null::default()));
+    p.restore(ampd::player::Saved { songs: vec!["tone.flac".into()], ..songs });
+    p.play(None).unwrap();
+    wait("some sound", || p.status().elapsed_ms > 100);
+    let before = p.status().elapsed_ms;
+    p.pause(true);
+    let after = p.status().elapsed_ms;
+    assert!((before..before + 40).contains(&after), "{before} {after}");
+    // The piece under way is still heard. Then the time stands still.
+    std::thread::sleep(Duration::from_millis(150));
+    let settled = p.status().elapsed_ms;
+    assert!((after..after + 100).contains(&settled), "{after} {settled}");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(p.status().elapsed_ms, settled);
 }

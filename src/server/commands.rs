@@ -329,7 +329,11 @@ impl Server {
                         at..at + 1
                     }
                 };
-                let mut to = position(second, &player.status())?;
+                let status = player.status();
+                let mut to = position(second, &status)?;
+                if second.starts_with(['+', '-']) && status.song.is_some_and(|(at, _)| from.contains(&at)) {
+                    return Err(Ack::argument("Cannot move current song relative to itself"));
+                }
                 // Relative to the current song as it is without the moved ones.
                 if second.starts_with(['+', '-']) && from.end <= to {
                     to -= from.len();

@@ -9,6 +9,7 @@
 use crate::decode::{self, Decoder, Format};
 use crate::output::Output;
 use crate::queue::{self, Modes, Queue};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -22,7 +23,8 @@ const AHEAD_MS: u64 = 3000;
 /// Commands take effect between two pieces, so they are kept short.
 const PIECE_FRAMES: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum State {
     #[default]
     Stop,
@@ -51,6 +53,18 @@ pub struct Status {
     pub modes: Modes,
     pub queue_version: u32,
     pub queue_length: usize,
+}
+
+/// What a restart needs to go on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub songs: Vec<String>,
+    /// A position.
+    pub current: Option<usize>,
+    pub elapsed_ms: u64,
+    pub state: State,
+    pub modes: Modes,
 }
 
 enum Piece {
@@ -397,6 +411,29 @@ impl Player {
 
     pub fn clear_error(&self) {
         self.act(|inner| inner.error = None);
+    }
+
+    pub fn save(&self) -> Saved {
+        let inner = self.shared.lock();
+        Saved {
+            songs: inner.queue.items().iter().map(|i| i.uri.clone()).collect(),
+            current: inner.queue.current().map(|(at, _)| at),
+            elapsed_ms: inner.elapsed_ms(),
+            state: inner.state,
+            modes: inner.queue.modes(),
+        }
+    }
+
+    /// Replaces the queue.
+    pub fn restore(&self, saved: Saved) {
+        self.act(|inner| {
+            inner.stop();
+            inner.queue.restore(saved.songs, saved.current, saved.modes);
+            if let Some(id) = inner.current_id().filter(|_| saved.state != State::Stop) {
+                inner.start(id, saved.elapsed_ms);
+                inner.state = saved.state;
+            }
+        });
     }
 
     pub fn status(&self) -> Status {

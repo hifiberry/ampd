@@ -1,6 +1,7 @@
 //! The songs to play and which comes next. No I/O and no clock.
 
 use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +13,8 @@ pub struct Item {
 }
 
 /// A mode that can also be on for one song only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     #[default]
     Off,
@@ -20,7 +22,8 @@ pub enum Mode {
     Oneshot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Modes {
     pub repeat: bool,
     pub random: bool,

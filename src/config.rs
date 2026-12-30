@@ -15,6 +15,8 @@ pub struct Settings {
     pub device: String,
     pub mixer_device: String,
     pub mixer_control: Option<String>,
+    /// Do not start to play by itself after a restart.
+    pub restore_paused: bool,
 }
 
 impl Default for Settings {
@@ -26,6 +28,7 @@ impl Default for Settings {
             device: "default".into(),
             mixer_device: "default".into(),
             mixer_control: Some("Master".into()),
+            restore_paused: false,
         }
     }
 }
@@ -106,6 +109,7 @@ pub fn parse(text: &str) -> Result<Settings, String> {
                 let (password, list) = value.rsplit_once('@').ok_or_else(|| failed("password needs the form \"PASSWORD@PERMISSIONS\"".into()))?;
                 passwords.push((password.to_string(), Access::parse(list).map_err(failed)?));
             }
+            "restore_paused" => settings.restore_paused = matches!(value.as_str(), "yes" | "true" | "1"),
             "default_permissions" => default = Some(Access::parse(&value).map_err(failed)?),
             _ => {}
         }

@@ -2,8 +2,9 @@ use ampd::config::{self, Settings};
 use ampd::decode::{self, Decoder};
 use ampd::library::{Config, Library};
 use ampd::output::{Mixer, Null, Output};
-use ampd::player::Player;
+use ampd::player::{Player, State};
 use ampd::server::Server;
+use ampd::state;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -102,14 +103,23 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
     let (output, mixer) = sound(args.silent, &settings)?;
-    let lib = Arc::new(Library::open(Config::new(&music_dir, args.db))?);
+    let lib = Arc::new(Library::open(Config::new(&music_dir, &args.db))?);
     let player = Arc::new(Player::new(Arc::new(move |uri: &str| open(&music_dir, uri)), output));
     let server = Server::new(lib.clone(), player.clone(), mixer, settings.access);
+
+    let state_file = args.db.with_file_name("state.json");
+    if let Some(mut saved) = state::load(&state_file) {
+        if settings.restore_paused && saved.state == State::Play {
+            saved.state = State::Pause;
+        }
+        player.restore(saved);
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     runtime.block_on(async {
         let api = tokio::net::TcpListener::bind(args.api).await?;
         log::info!("library interface on {}", args.api);
+        tokio::spawn(state::keep(player.clone(), state_file.clone()));
         let mut clients = tokio::task::JoinSet::new();
         for address in &settings.listen {
             let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| format!("{address}: {e}"))?;
@@ -127,6 +137,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })?;
+    if let Err(e) = state::store(&state_file, &player.save()) {
+        log::error!("{}: {e}", state_file.display());
+    }
     player.stop();
     // Do not wait for a running scan: a commit is all or nothing.
     runtime.shutdown_background();
