@@ -1,0 +1,6 @@
+[Unit]
+Description=Show changed network shares in the music library
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/ampd-reconcile

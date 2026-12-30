@@ -20,7 +20,16 @@ Works today:
 Saved playlists (M3U files), stickers and ReplayGain work as clients of MPD
 expect.
 
-Not yet: encrypted HLS, crossfade, Zeroconf.
+Not yet: encrypted HLS, crossfade.
+
+## Package
+
+    packaging/build-deb.sh arm64
+
+builds `hifiberry-ampd` in a container and puts it into `out/`. It is installed
+instead of `hifiberry-mpd` and uses the same music folder, playlists and
+`~/etc/mpd.conf`. The start script links mounted network shares into the music
+folder and passes the sound card's mixer to ampd; it does not change the file.
 
 Volume belongs to the system: ampd drives an ALSA mixer control (`Master`) and
 has no volume of its own. Without the control, volume commands fail.

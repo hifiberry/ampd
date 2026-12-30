@@ -1,0 +1,5 @@
+hifiberry-ampd (0.1.0) trixie; urgency=medium
+
+  * First package: library, player, radio and the MPD protocol.
+
+ -- HiFiBerry <support@hifiberry.com>  Wed, 30 Dec 2026 22:37:45 +0000

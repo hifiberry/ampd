@@ -1,0 +1,53 @@
+#!/bin/bash
+# Starts ampd for the user in /etc/hifiberry.user. With --links it only brings
+# the links to network shares in the music folder up to date.
+set -u
+
+config="$HOME/etc/mpd.conf"
+default=/usr/share/ampd/mpd.conf
+
+if [ "$(id -u)" != 0 ]; then
+    user=$(grep -vE '^[[:space:]]*(#|$)' /etc/hifiberry.user 2>/dev/null | head -1 | tr -d '[:space:]')
+    if [ "$(id -un)" != "$user" ]; then
+        echo "not starting ampd: it runs as the user in /etc/hifiberry.user (${user:-none})"
+        exit 0
+    fi
+fi
+
+if [ ! -s "$config" ]; then
+    mkdir -p "$HOME/etc" && cp "$default" "$config" || exit 1
+fi
+
+# Each mounted share gets a link in the music folder. Links to shares that are
+# gone are removed. Anything that is not a link is the user's and stays.
+link_shares() {
+    local music share link
+    music=$(sed -nE 's/^[[:space:]]*music_directory[[:space:]]+"([^"]+)".*/\1/p' "$config" | head -1)
+    music=${music:-/var/lib/mpd/music}
+    mkdir -p "$music" || return
+    find "$music" -maxdepth 1 -xtype l -print -delete | sed 's/^/removed the dead link /'
+    command -v config-sambamount >/dev/null || return
+    config-sambamount --list-mounted-dirs | while IFS= read -r share; do
+        [ -d "$share" ] || continue
+        link="$music/$(basename "$share")"
+        if [ -L "$link" ]; then
+            [ "$(readlink -f "$link")" = "$(readlink -f "$share")" ] && continue
+            rm "$link"
+        elif [ -e "$link" ]; then
+            echo "$share is not linked: $link is in the way"
+            continue
+        fi
+        ln -s "$share" "$link" && echo "linked $share"
+    done
+}
+
+link_shares
+[ "${1:-}" = --links ] && exit 0
+
+options=()
+if command -v config-soundcard >/dev/null; then
+    card=$(config-soundcard --no-eeprom --hw) && control=$(config-soundcard --no-eeprom --volume-control-softvol) &&
+        [ -n "$card" ] && [ -n "$control" ] && options=(--mixer "hw:$card" "$control")
+fi
+echo "mixer: ${options[*]:-as configured}"
+exec "${AMPD:-/usr/bin/ampd}" --config "$config" ${options[@]+"${options[@]}"}

@@ -1,0 +1,11 @@
+#!/bin/bash
+# After a change of network shares: renew the links, then scan the library.
+set -eu
+user=$(grep -vE '^[[:space:]]*(#|$)' /etc/hifiberry.user | head -1 | tr -d '[:space:]')
+runuser -l "$user" -s /bin/bash -c '/usr/bin/start-ampd --links'
+exec 3<>/dev/tcp/127.0.0.1/6600
+read -r -t 5 _ <&3
+printf 'update\n' >&3
+read -r -t 5 answer <&3
+echo "library: $answer"
+case $answer in updating_db:*) ;; *) exit 1 ;; esac

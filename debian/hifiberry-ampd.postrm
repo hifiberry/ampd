@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+# The library is read again from the music. Stickers and the queue are not.
+if [ "$1" = purge ]; then
+    rm -f /var/lib/ampd/library.db /var/lib/ampd/library.db-wal /var/lib/ampd/library.db-shm
+fi
+
+#DEBHELPER#
