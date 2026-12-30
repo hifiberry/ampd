@@ -13,6 +13,7 @@ impl From<queue::Error> for Ack {
             queue::Error::BadPosition => Code::Argument,
             queue::Error::NoSuchId => Code::NoExist,
             queue::Error::Full => Code::TooLarge,
+            queue::Error::NotSeekable => Code::PlayerSync,
         };
         Ack::new(code, e.to_string())
     }
@@ -224,7 +225,7 @@ impl Server {
                 }
             }
             "tagtypes" => tag_types(args, client, out)?,
-            "urlhandlers" => {}
+            "urlhandlers" => out.push("handler: http://\nhandler: https://\n"),
             "decoders" => {
                 for (plugin, suffixes, types) in DECODERS {
                     out.pair("plugin", plugin);
@@ -288,6 +289,11 @@ impl Server {
             "setvol" | "volume" | "getvol" => self.volume(name, first, out)?,
 
             "add" => {
+                if first.contains("://") {
+                    address(first)?;
+                    self.insert(vec![first.into()], arg(1))?;
+                    return Ok(());
+                }
                 let songs = self.lib.paths(first.trim_matches('/'))?;
                 if songs.is_empty() && !first.trim_matches('/').is_empty() {
                     return Err(no_such_directory());
@@ -295,7 +301,9 @@ impl Server {
                 self.insert(songs, arg(1))?;
             }
             "addid" => {
-                if self.lib.song(first)?.is_none() {
+                if first.contains("://") {
+                    address(first)?;
+                } else if self.lib.song(first)?.is_none() {
                     return Err(no_such_song());
                 }
                 out.pair("Id", self.insert(vec![first.into()], arg(1))?);
@@ -581,10 +589,19 @@ impl Server {
     }
 
     fn queue_songs(&self, items: impl Iterator<Item = (usize, Item)>, client: &Client, out: &mut Out) -> Result<()> {
+        // Only the station that plays has told its name.
+        let status = self.player.status();
+        let playing = status.song.zip(status.stream).map(|((_, id), tags)| (id, tags));
         for (at, item) in items {
             match self.lib.song(&item.uri)? {
                 Some(track) => song(&track, client, out),
-                None => out.pair("file", &item.uri),
+                None => {
+                    out.pair("file", &item.uri);
+                    if let Some(tags) = playing.as_ref().filter(|(id, _)| *id == item.id).map(|(_, tags)| tags) {
+                        tags.title.iter().for_each(|t| out.pair("Title", t));
+                        tags.name.iter().for_each(|n| out.pair("Name", n));
+                    }
+                }
             }
             out.pair("Pos", at);
             out.pair("Id", item.id);
@@ -646,6 +663,11 @@ const DECODERS: &[(&str, &[&str], &[&str])] = &[
     ("opus", &["opus"], &["audio/opus"]),
     ("pcm", &["wav", "aif", "aiff"], &["audio/wav", "audio/aiff"]),
 ];
+
+/// Only the network: a file outside the library is nobody's business.
+fn address(uri: &str) -> Result<()> {
+    if crate::source::is_url(uri) { Ok(()) } else { Err(Ack::argument("Unsupported URI scheme")) }
+}
 
 fn time(s: &str) -> Result<u64> {
     u64::try_from(seconds(s)?).map_err(|_| Ack::argument(format!("Negative value not allowed: {s}")))

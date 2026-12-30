@@ -10,11 +10,14 @@ Works today:
 - the [library interface](docs/library-api.md), local HTTP for audiocontrol
 - gapless playback of local FLAC, MP3, AAC, ALAC, Vorbis, Opus, WAV and AIFF
   files through ALSA
+- radio and files over HTTP and HTTPS: MP3, AAC and HE-AAC, Ogg (Vorbis, Opus,
+  FLAC), HLS, M3U and PLS playlists, station names and titles. A lost station
+  is called again
 - the MPD protocol as far as audiocontrol needs it: queue, playback, `idle`,
   `find`, `search` and `list` with filters, browsing, cover art. Settings are
   read from an existing `mpd.conf` with `--config`
 
-Not yet: radio, saved playlists, stickers, ReplayGain, Zeroconf.
+Not yet: encrypted HLS, saved playlists, stickers, ReplayGain, Zeroconf.
 
 Volume belongs to the system: ampd drives an ALSA mixer control (`Master`) and
 has no volume of its own. Without the control, volume commands fail.

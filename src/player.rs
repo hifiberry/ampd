@@ -6,9 +6,10 @@
 //! Every time a song is started it gets a number, its *play*. Decoded sound
 //! carries it, so the same song twice in a row stays two songs.
 
-use crate::decode::{self, Decoder, Format};
+use crate::decode::{self, Format};
 use crate::output::Output;
 use crate::queue::{self, Modes, Queue};
+use crate::source::{Cancel, Song, Tags};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -16,10 +17,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Opens what a queue entry names.
-pub type Opener = Arc<dyn Fn(&str) -> decode::Result<Decoder> + Send + Sync>;
+pub type Opener = Arc<dyn Fn(&str, &Cancel) -> decode::Result<Song> + Send + Sync>;
 
 /// Sound decoded ahead.
 const AHEAD_MS: u64 = 3000;
+/// The same for a station, whose line can be bad for a moment.
+const STREAM_AHEAD_MS: u64 = 10_000;
+/// A station starts, and starts again after it ran dry, with this much.
+const STREAM_START_MS: u64 = 1500;
 /// Commands take effect between two pieces, so they are kept short.
 const PIECE_FRAMES: usize = 4096;
 
@@ -50,6 +55,8 @@ pub struct Status {
     pub duration_ms: Option<u64>,
     pub format: Option<Format>,
     pub error: Option<String>,
+    /// What the station that plays says about itself.
+    pub stream: Option<Tags>,
     pub modes: Modes,
     pub queue_version: u32,
     pub queue_length: usize,
@@ -68,7 +75,7 @@ pub struct Saved {
 }
 
 enum Piece {
-    Sound { play: u64, id: u32, format: Format, samples: Vec<i32>, end_ms: u64, duration_ms: Option<u64> },
+    Sound { play: u64, id: u32, format: Format, samples: Vec<i32>, end_ms: u64, duration_ms: Option<u64>, tags: Option<Arc<Tags>> },
     /// A song that could not be opened takes its turn, and is over.
     Failed { play: u64, id: u32 },
     End,
@@ -101,6 +108,7 @@ struct Heard {
     since: Option<Instant>,
     duration_ms: Option<u64>,
     format: Option<Format>,
+    tags: Option<Arc<Tags>>,
 }
 
 struct Inner {
@@ -116,6 +124,10 @@ struct Inner {
     job: u64,
     /// The play that was decoded to its end, if what follows is still open.
     decoded: Option<u64>,
+    /// Whoever loads the target's sound stops when this is cancelled.
+    cancel: Cancel,
+    /// The play that is a station, while it gathers sound to start with.
+    gathering: Option<u64>,
     /// Changes when what was written before no longer counts.
     epoch: u64,
     discard: bool,
@@ -155,10 +167,29 @@ impl Inner {
     /// Give the decoder a song. Returns its play.
     fn aim(&mut self, id: u32, from_ms: u64) -> u64 {
         self.last_play += 1;
-        self.job += 1;
+        self.leave();
         self.decoded = None;
         self.target = self.queue.get(id).map(|i| Target { play: self.last_play, id, uri: i.uri.clone(), from_ms });
         self.last_play
+    }
+
+    /// Whatever is being loaded is no longer wanted.
+    fn leave(&mut self) {
+        self.job += 1;
+        self.gathering = None;
+        std::mem::take(&mut self.cancel).cancel();
+    }
+
+    /// A station has not enough sound yet to start with.
+    fn gathers(&mut self) -> bool {
+        let Some(play) = self.gathering else { return false };
+        let done = self.decoded == Some(play) || self.buffered_ms() >= STREAM_START_MS
+            // What plays before it goes on.
+            || matches!(self.pieces.front(), Some(Piece::Sound { play: p, .. } | Piece::Failed { play: p, .. }) if *p != play);
+        if done && self.pieces.front().is_some_and(|p| matches!(p, Piece::Sound { play: p, .. } if *p == play)) {
+            self.gathering = None;
+        }
+        !done
     }
 
     /// Play a song at once, dropping everything prepared.
@@ -182,7 +213,7 @@ impl Inner {
         self.state = State::Stop;
         self.target = None;
         self.decoded = None;
-        self.job += 1;
+        self.leave();
         self.heard = Heard::default();
     }
 
@@ -195,7 +226,7 @@ impl Inner {
                 self.ahead = Ahead::Song(id);
             }
             None => {
-                self.job += 1;
+                self.leave();
                 self.target = None;
                 self.decoded = None;
                 self.pieces.push_back(Piece::End);
@@ -267,6 +298,8 @@ impl Player {
                 target: None,
                 job: 0,
                 decoded: None,
+                cancel: Cancel::default(),
+                gathering: None,
                 epoch: 0,
                 discard: false,
                 failures: 0,
@@ -394,6 +427,9 @@ impl Player {
             if inner.current_id() != Some(id) {
                 inner.queue.select(id)?;
             }
+            if inner.current_id() == Some(id) && inner.heard.tags.is_some() {
+                return Err(queue::Error::NotSeekable);
+            }
             let duration = inner.heard.duration_ms;
             inner.start(id, to_ms);
             inner.heard.duration_ms = duration;
@@ -448,6 +484,7 @@ impl Player {
             duration_ms: inner.heard.duration_ms,
             format: inner.heard.format,
             error: inner.error.clone(),
+            stream: inner.heard.tags.as_deref().cloned(),
             modes: inner.queue.modes(),
             queue_version: inner.queue.version(),
             queue_length: inner.queue.items().len(),
@@ -465,13 +502,14 @@ impl Drop for Player {
 /// The song being decoded.
 struct Source {
     target: Target,
-    decoder: Decoder,
+    song: Song,
+    tags: Option<Arc<Tags>>,
     /// Frames since `target.from_ms`.
     frames: u64,
 }
 
 enum Job {
-    Open(Target),
+    Open(Target, Cancel),
     Decode,
 }
 
@@ -489,7 +527,7 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
                     job = inner.job;
                     source = None;
                     if let Some(target) = inner.target.clone() {
-                        break Job::Open(target);
+                        break Job::Open(target, inner.cancel.clone());
                     }
                 }
                 if inner.decoded == Some(inner.heard.play) && inner.state != State::Stop {
@@ -497,7 +535,12 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
                     shared.wake.notify_all();
                     continue;
                 }
-                if source.is_some() && inner.buffered_ms() < AHEAD_MS {
+                let ahead = match &source {
+                    Some(s) if s.song.stream.is_some() => STREAM_AHEAD_MS,
+                    Some(_) => AHEAD_MS,
+                    None => 0,
+                };
+                if inner.buffered_ms() < ahead {
                     break Job::Decode;
                 }
                 inner = shared.wait(inner);
@@ -505,16 +548,23 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
         };
 
         let failed = match todo {
-            Job::Open(target) => {
-                let opened = open(&target.uri).and_then(|mut decoder| {
-                    if target.from_ms > 0 {
-                        decoder.seek(target.from_ms)?;
+            Job::Open(mut target, cancel) => {
+                let opened = open(&target.uri, &cancel).and_then(|mut song| {
+                    // A station plays what it plays now.
+                    if song.stream.is_some() {
+                        target.from_ms = 0;
+                    } else if target.from_ms > 0 {
+                        song.decoder.seek(target.from_ms)?;
                     }
-                    Ok(decoder)
+                    Ok(song)
                 });
                 match opened {
-                    Ok(decoder) => {
-                        source = Some(Source { target, decoder, frames: 0 });
+                    Ok(song) => {
+                        let mut inner = shared.lock();
+                        if inner.job == job && song.stream.is_some() {
+                            inner.gathering = Some(target.play);
+                        }
+                        source = Some(Source { target, song, frames: 0, tags: None });
                         continue;
                     }
                     Err(e) => Some((target, e, true)),
@@ -522,7 +572,7 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
             }
             Job::Decode => {
                 let Some(s) = &mut source else { continue };
-                match s.decoder.next() {
+                match s.song.decoder.next() {
                     Ok(Some(block)) => {
                         let pieces = cut(s, block);
                         let mut inner = shared.lock();
@@ -568,6 +618,13 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
 fn cut(s: &mut Source, block: decode::Block) -> Vec<Piece> {
     let format = block.format;
     let width = format.channels.max(1) as usize;
+    if let Some(stream) = &s.song.stream {
+        let now = stream.tags.lock().unwrap_or_else(|e| e.into_inner());
+        if s.tags.as_deref() != Some(&*now) {
+            s.tags = Some(Arc::new(now.clone()));
+        }
+    }
+    let tags = s.tags.clone();
     let piece = |samples: Vec<i32>| {
         s.frames += (samples.len() / width) as u64;
         Piece::Sound {
@@ -575,7 +632,8 @@ fn cut(s: &mut Source, block: decode::Block) -> Vec<Piece> {
             id: s.target.id,
             format,
             end_ms: s.target.from_ms + s.frames * 1000 / u64::from(format.rate.max(1)),
-            duration_ms: s.decoder.duration_ms(),
+            duration_ms: if tags.is_some() { None } else { s.song.decoder.duration_ms() },
+            tags: tags.clone(),
             samples,
         }
     };
@@ -614,7 +672,7 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                 if opened.is_some() && pause != paused {
                     break (Todo::Pause(pause), epoch, None);
                 }
-                if inner.state == State::Play
+                if inner.state == State::Play && !inner.gathers()
                     && let Some(piece) = inner.pieces.pop_front() {
                         let turned = match &piece {
                             Piece::Sound { play, id, .. } | Piece::Failed { play, id } if *play != inner.heard.play => {
@@ -680,7 +738,7 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                     shared.tell(Change::Options);
                 }
             }
-            Todo::Play(Piece::Sound { play, format, samples, end_ms, duration_ms, .. }) => {
+            Todo::Play(Piece::Sound { play, format, samples, end_ms, duration_ms, tags, .. }) => {
                 let result = (|| {
                     let same = opened.is_some_and(|o| (o.rate, o.channels) == (format.rate, format.channels));
                     if !same {
@@ -702,7 +760,11 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                 match result {
                     Ok(()) => {
                         let delay = output.delay() * 1000 / u64::from(format.rate.max(1));
-                        let first = inner.heard.format.is_none();
+                        let first = inner.heard.format.is_none() || inner.heard.tags != tags;
+                        if tags.is_some() && inner.pieces.is_empty() && inner.decoded != Some(play) {
+                            // Ran dry. Better one longer gap than many.
+                            inner.gathering = Some(play);
+                        }
                         inner.heard = Heard {
                             play,
                             written_ms: end_ms,
@@ -710,6 +772,7 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                             since: Some(Instant::now()),
                             duration_ms,
                             format: Some(format),
+                            tags,
                         };
                         drop(inner);
                         if first {

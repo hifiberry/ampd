@@ -39,6 +39,8 @@ pub enum Error {
     NoSuchId,
     #[error("Playlist is too large")]
     Full,
+    #[error("Not seekable")]
+    NotSeekable,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

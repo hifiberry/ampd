@@ -1,9 +1,9 @@
 //! The protocol as clients see it.
 mod common;
-use ampd::decode::Decoder;
 use ampd::library::Library;
 use ampd::output::{Mixer, Null};
 use ampd::player::Player;
+use ampd::source::Cancel;
 use ampd::server::{Access, Server};
 use common::{fixture, Music};
 use lofty::tag::ItemKey;
@@ -34,10 +34,7 @@ struct Daemon {
 fn start(music: Music, access: Access, mixer: Option<Arc<dyn Mixer>>) -> Daemon {
     let lib = Arc::new(music.scanned());
     let dir = music.dir();
-    let player = Player::new(Arc::new(move |uri: &str| {
-        let file = std::fs::File::open(dir.join(uri)).map_err(|e| ampd::decode::Error::Read(e.into()))?;
-        Decoder::open(Box::new(file), uri.rsplit_once('.').map(|(_, e)| e))
-    }), Box::new(Null::default()));
+    let player = Player::new(Arc::new(move |uri: &str, cancel: &Cancel| ampd::source::open(&dir, uri, cancel)), Box::new(Null::default()));
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let server = Server::new(lib.clone(), Arc::new(player), mixer, access);
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -233,6 +230,7 @@ fn queue_editing() {
     for (cmd, reply) in [
         ("add nowhere.flac", "ACK [50@0] {add} No such directory"),
         ("add ../../etc/passwd", "ACK [50@0] {add} No such directory"),
+        ("add file:///etc/passwd", "ACK [2@0] {add} Unsupported URI scheme"),
         ("addid nowhere.flac", "ACK [50@0] {addid} No such song"),
         ("play 99", "ACK [2@0] {play} Bad song index"),
         ("playid 99", "ACK [50@0] {playid} No such song"),
