@@ -9,6 +9,7 @@
 use crate::decode::{self, Format};
 use crate::output::Output;
 use crate::queue::{self, Modes, Queue};
+use crate::replay_gain::{self, Gains, Settings};
 use crate::source::{Cancel, Song, Tags};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -72,10 +73,12 @@ pub struct Saved {
     pub elapsed_ms: u64,
     pub state: State,
     pub modes: Modes,
+    /// None leaves it as configured.
+    pub replay_gain: Option<replay_gain::Mode>,
 }
 
 enum Piece {
-    Sound { play: u64, id: u32, format: Format, samples: Vec<i32>, end_ms: u64, duration_ms: Option<u64>, tags: Option<Arc<Tags>> },
+    Sound { play: u64, id: u32, format: Format, samples: Vec<i32>, end_ms: u64, duration_ms: Option<u64>, tags: Option<Arc<Tags>>, gains: Gains },
     /// A song that could not be opened takes its turn, and is over.
     Failed { play: u64, id: u32 },
     End,
@@ -134,6 +137,7 @@ struct Inner {
     /// Songs in a row that gave no sound.
     failures: usize,
     closing: bool,
+    replay_gain: Settings,
     played_ms: u64,
 }
 
@@ -304,6 +308,7 @@ impl Player {
                 discard: false,
                 failures: 0,
                 closing: false,
+                replay_gain: Settings::default(),
                 played_ms: 0,
             }),
             wake: Condvar::new(),
@@ -440,6 +445,16 @@ impl Player {
         })
     }
 
+    /// Takes effect with the next piece of sound.
+    pub fn set_replay_gain(&self, settings: Settings) {
+        self.shared.lock().replay_gain = settings;
+        self.shared.tell(Change::Options);
+    }
+
+    pub fn replay_gain(&self) -> Settings {
+        self.shared.lock().replay_gain
+    }
+
     /// How long sound was played since the start.
     pub fn played_ms(&self) -> u64 {
         self.shared.lock().played_ms
@@ -457,6 +472,7 @@ impl Player {
             elapsed_ms: inner.elapsed_ms(),
             state: inner.state,
             modes: inner.queue.modes(),
+            replay_gain: Some(inner.replay_gain.mode),
         }
     }
 
@@ -464,6 +480,7 @@ impl Player {
     pub fn restore(&self, saved: Saved) {
         self.act(|inner| {
             inner.stop();
+            inner.replay_gain.mode = saved.replay_gain.unwrap_or(inner.replay_gain.mode);
             inner.queue.restore(saved.songs, saved.current, saved.modes);
             if let Some(id) = inner.current_id().filter(|_| saved.state != State::Stop) {
                 inner.start(id, saved.elapsed_ms);
@@ -634,6 +651,7 @@ fn cut(s: &mut Source, block: decode::Block) -> Vec<Piece> {
             end_ms: s.target.from_ms + s.frames * 1000 / u64::from(format.rate.max(1)),
             duration_ms: if tags.is_some() { None } else { s.song.decoder.duration_ms() },
             tags: tags.clone(),
+            gains: s.song.gains,
             samples,
         }
     };
@@ -649,7 +667,8 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
         Discard,
         Close,
         Pause(bool),
-        Play(Piece),
+        /// With what to multiply its samples.
+        Play(Piece, Option<f64>),
     }
     let mut opened: Option<Format> = None;
     let mut paused = false;
@@ -684,7 +703,11 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                         };
                         // There is room now, or something to decide.
                         shared.wake.notify_all();
-                        break (Todo::Play(piece), epoch, turned);
+                        let factor = match &piece {
+                            Piece::Sound { gains, .. } => gains.factor(&inner.replay_gain, inner.queue.modes().random),
+                            _ => None,
+                        };
+                        break (Todo::Play(piece, factor), epoch, turned);
                     }
                 inner = shared.wait(inner);
             }
@@ -715,8 +738,8 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                 }
                 paused = pause;
             }
-            Todo::Play(Piece::Failed { .. }) => {}
-            Todo::Play(Piece::End) => {
+            Todo::Play(Piece::Failed { .. }, _) => {}
+            Todo::Play(Piece::End, _) => {
                 output.drain();
                 let mut inner = shared.lock();
                 if inner.epoch != epoch {
@@ -738,7 +761,10 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                     shared.tell(Change::Options);
                 }
             }
-            Todo::Play(Piece::Sound { play, format, samples, end_ms, duration_ms, tags, .. }) => {
+            Todo::Play(Piece::Sound { play, format, mut samples, end_ms, duration_ms, tags, .. }, factor) => {
+                if let Some(factor) = factor {
+                    replay_gain::apply(&mut samples, factor);
+                }
                 let result = (|| {
                     let same = opened.is_some_and(|o| (o.rate, o.channels) == (format.rate, format.channels));
                     if !same {

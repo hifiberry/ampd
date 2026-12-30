@@ -10,3 +10,4 @@ pub mod server;
 pub mod config;
 pub mod state;
 pub mod source;
+pub mod replay_gain;

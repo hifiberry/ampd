@@ -1,12 +1,15 @@
 //! Clients of the MPD protocol: connections, permissions and `idle`.
 
 mod commands;
+mod playlists;
+mod stickers;
 
 use crate::library::{Event, Library};
 use crate::output::Mixer;
 use crate::player::{Change, Player};
 use crate::protocol::{words, Ack, Code};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -83,6 +86,8 @@ pub struct Server {
     player: Arc<Player>,
     mixer: Option<Arc<dyn Mixer>>,
     access: Access,
+    playlists: playlists::Playlists,
+    stickers: stickers::Stickers,
     changes: broadcast::Sender<Subsystems>,
     clients: Arc<Semaphore>,
     kill: Notify,
@@ -91,23 +96,27 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(lib: Arc<Library>, player: Arc<Player>, mixer: Option<Arc<dyn Mixer>>, access: Access) -> Arc<Server> {
+    pub fn new(lib: Arc<Library>, player: Arc<Player>, mixer: Option<Arc<dyn Mixer>>, access: Access,
+        playlists: PathBuf, stickers: &Path) -> rusqlite::Result<Arc<Server>> {
         let changes = broadcast::channel(256).0;
         if let Some(mixer) = &mixer {
             let changes = changes.clone();
             mixer.on_change(Box::new(move || drop(changes.send(subsystem("mixer").unwrap_or_default()))));
         }
-        Arc::new(Server {
+        let playlists = playlists::Playlists::new(playlists, lib.music_dir());
+        Ok(Arc::new(Server {
             lib,
             player,
             mixer,
             access,
+            playlists,
+            stickers: stickers::Stickers::open(stickers)?,
             changes,
             clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
             kill: Notify::new(),
             started: Instant::now(),
             updates: 0.into(),
-        })
+        }))
     }
 
     /// Serve clients until one of them sends `kill`.
@@ -411,14 +420,5 @@ fn drain(changes: &mut broadcast::Receiver<Subsystems>) -> Option<Subsystems> {
         Ok(change) => Some(change),
         Err(broadcast::error::TryRecvError::Lagged(_)) => Some(Subsystems::MAX),
         Err(_) => None,
-    }
-}
-
-static WARNED: AtomicBool = AtomicBool::new(false);
-
-/// ReplayGain is not there yet; say so once instead of for every client.
-fn warn_replay_gain() {
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        log::warn!("a client asked for ReplayGain, which ampd does not have yet");
     }
 }

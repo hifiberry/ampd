@@ -105,7 +105,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let (output, mixer) = sound(args.silent, &settings)?;
     let lib = Arc::new(Library::open(Config::new(&music_dir, &args.db))?);
     let player = Arc::new(Player::new(Arc::new(move |uri: &str, cancel: &Cancel| source::open(&music_dir, uri, cancel)), output));
-    let server = Server::new(lib.clone(), player.clone(), mixer, settings.access);
+    player.set_replay_gain(settings.replay_gain);
+    let playlists = settings.playlist_dir.clone().unwrap_or_else(|| args.db.with_file_name("playlists"));
+    let server = Server::new(lib.clone(), player.clone(), mixer, settings.access, playlists, &args.db.with_file_name("stickers.db"))?;
 
     let state_file = args.db.with_file_name("state.json");
     if let Some(mut saved) = state::load(&state_file) {
