@@ -26,7 +26,7 @@ impl Output for Null {
     }
     fn write(&mut self, samples: &[i32]) -> Result<()> {
         let Some(f) = self.format else { return Ok(()) };
-        let length = Duration::from_secs_f64(samples.len() as f64 / f64::from(f.rate * f.channels));
+        let length = Duration::from_secs_f64(samples.len() as f64 / (f64::from(f.rate) * f64::from(f.channels)).max(1.0));
         let now = Instant::now();
         self.until = Some(self.until.map_or(now, |u| u.max(now)) + length);
         std::thread::sleep(self.left().saturating_sub(BUFFER));

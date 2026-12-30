@@ -2,7 +2,7 @@ use ampd::config::{self, Settings};
 use ampd::library::{Config, Library};
 use ampd::output::{Mixer, Null, Output};
 use ampd::player::{Player, State};
-use ampd::server::Server;
+use ampd::server::{listen, Server};
 use ampd::source::{self, Cancel};
 use ampd::state;
 use std::net::SocketAddr;
@@ -105,6 +105,12 @@ fn sound(silent: bool, _settings: &Settings) -> Result<Sound, String> {
     Err("this ampd was built without ALSA; use --output null".into())
 }
 
+async fn damaged(lib: &Library) {
+    while !lib.is_damaged() {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = match &args.config {
         Some(file) => {
@@ -139,8 +145,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         log::info!("library interface on {}", args.api);
         tokio::spawn(state::keep(player.clone(), state_file.clone()));
         let mut clients = tokio::task::JoinSet::new();
+        let both = settings.listen.iter().any(|a| a.is_ipv4());
         for address in &settings.listen {
-            let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| format!("{address}: {e}"))?;
+            let listener = listen(*address, both).map_err(|e| format!("{address}: {e}"))?;
             log::info!("MPD protocol on {address}");
             clients.spawn(server.clone().serve(listener));
         }
@@ -148,7 +155,9 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         lib.request_scan();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            result = ampd::api::serve(api, lib) => result?,
+            result = ampd::api::serve(api, lib.clone()) => result?,
+            // The service is started again, and with that comes a new library.
+            _ = damaged(&lib) => return Err("the library was damaged".into()),
             Some(result) = clients.join_next() => result??,
             _ = terminate.recv() => {}
             _ = tokio::signal::ctrl_c() => {}

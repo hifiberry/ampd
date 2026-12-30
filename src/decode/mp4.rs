@@ -9,6 +9,8 @@ use std::io::{Read, Result, Seek, SeekFrom};
 const MAX_ATOM: u64 = 64 * 1024;
 /// Damaged files can nest and repeat without end.
 const MAX_ATOMS: u32 = 10_000;
+/// What is needed here is five deep.
+const MAX_DEPTH: u32 = 8;
 
 /// In units of the track's own clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,14 +38,15 @@ pub fn music(source: &mut (impl Read + Seek)) -> Result<Option<Music>> {
     let mut found = Found::default();
     let result = source.seek(SeekFrom::End(0)).and_then(|end| {
         source.seek(SeekFrom::Start(0))?;
-        walk(source, end, &mut found)
+        walk(source, end, MAX_DEPTH, &mut found)
     });
     source.seek(SeekFrom::Start(0))?;
     result?;
     Ok(found.music())
 }
 
-fn walk(s: &mut (impl Read + Seek), end: u64, found: &mut Found) -> Result<()> {
+fn walk(s: &mut (impl Read + Seek), end: u64, depth: u32, found: &mut Found) -> Result<()> {
+    let Some(depth) = depth.checked_sub(1) else { return Ok(()) };
     let mut at = s.stream_position()?;
     while at + 8 <= end && found.atoms < MAX_ATOMS {
         found.atoms += 1;
@@ -59,10 +62,10 @@ fn walk(s: &mut (impl Read + Seek), end: u64, found: &mut Found) -> Result<()> {
         }
         let Some(next) = at.checked_add(size).filter(|n| size >= header && *n <= end) else { break };
         match &head[4..8] {
-            b"moov" | b"trak" | b"edts" | b"mdia" | b"udta" | b"ilst" => walk(s, next, found)?,
+            b"moov" | b"trak" | b"edts" | b"mdia" | b"udta" | b"ilst" => walk(s, next, depth, found)?,
             b"meta" => {
                 s.seek(SeekFrom::Start(at + header + 4))?;
-                walk(s, next, found)?;
+                walk(s, next, depth, found)?;
             }
             kind @ (b"mvhd" | b"mdhd" | b"elst" | b"----") if size - header <= MAX_ATOM => {
                 let mut data = vec![0; (size - header) as usize];

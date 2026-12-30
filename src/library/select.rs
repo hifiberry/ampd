@@ -96,13 +96,21 @@ pub enum Entry {
     Song(String),
 }
 
+/// A short pattern can stand for a huge one. This is enough for what people
+/// look for, and every column that is searched holds one.
+const PATTERN_BYTES: usize = 256 * 1024;
+
+pub fn pattern(text: &str) -> std::result::Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(text).size_limit(PATTERN_BYTES).dfa_size_limit(PATTERN_BYTES).build()
+}
+
 pub fn add_functions(conn: &Connection) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     conn.create_scalar_function("fold", 1, flags, |ctx| Ok(fold(ctx.get_raw(0).as_str()?)))?;
     // The pattern is compiled once per statement, not once per song.
     conn.create_scalar_function("matches", 2, flags, |ctx| {
         let pattern = ctx.get_or_create_aux(0, |v| -> std::result::Result<_, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(regex::Regex::new(v.as_str()?)?)
+            Ok(pattern(v.as_str()?)?)
         })?;
         Ok(ctx.get_raw(1).as_str()?.split('\u{1f}').any(|v| pattern.is_match(v)))
     })
@@ -114,6 +122,16 @@ fn after(folder: &str) -> String {
 }
 
 impl Filter {
+    /// How many patterns have to be kept while it runs.
+    pub fn patterns(&self) -> usize {
+        match self {
+            Filter::And(all) => all.iter().map(Filter::patterns).sum(),
+            Filter::Not(one) => one.patterns(),
+            Filter::Tag { kind: Match::Regex, .. } => 1,
+            _ => 0,
+        }
+    }
+
     /// An index leads to the songs.
     fn by_album(&self) -> bool {
         match self {

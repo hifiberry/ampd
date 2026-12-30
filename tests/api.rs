@@ -143,6 +143,9 @@ fn only_requests_addressed_to_this_machine_are_answered() {
     let as_host = |h: &str| s.http.get(s.url("/library")).header("Host", h).call().unwrap().status();
     assert_eq!(as_host("evil.example"), 403);
     assert_eq!(as_host("localhost:6601"), 200);
+    let from = |page: &str| s.http.post(s.url("/library/update")).header("Origin", page).send_empty().unwrap().status();
+    assert_eq!((from("http://evil.example"), from("null")), (403.try_into().unwrap(), 403.try_into().unwrap()));
+    assert_eq!(from("http://localhost:1080"), 202);
 }
 
 #[test]

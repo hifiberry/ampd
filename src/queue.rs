@@ -44,6 +44,8 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Of all addresses together.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_LENGTH: usize = 100_000;
 
 #[derive(Debug, Default)]
@@ -97,6 +99,10 @@ impl Queue {
         let at = at.unwrap_or(self.items.len());
         self.check(&(at..at))?;
         if self.items.len() + uris.len() > MAX_LENGTH {
+            return Err(Error::Full);
+        }
+        // Paths are short. Whoever sends long addresses could fill the memory.
+        if uris.iter().any(|u| u.len() > 500) && self.items.iter().map(|i| &i.uri).chain(&uris).map(String::len).sum::<usize>() > MAX_BYTES {
             return Err(Error::Full);
         }
         let first = self.last_id + 1;
@@ -180,9 +186,15 @@ impl Queue {
     }
 
     pub fn set_modes(&mut self, modes: Modes) {
-        let was_random = std::mem::replace(&mut self.modes, modes).random;
-        if modes.random && !was_random {
+        let before = std::mem::replace(&mut self.modes, modes);
+        if modes.random && !before.random {
             self.reorder();
+        } else if modes.random && !modes.repeat && self.order.len() > self.items.len() {
+            // The next round was decided already, and is not wanted any more:
+            // this song is the last.
+            let last = self.order.remove(0);
+            self.order.retain(|i| *i != last);
+            self.order.push(last);
         } else if !modes.random {
             self.order.clear();
         }
@@ -312,6 +324,18 @@ mod tests {
         q.insert((0..n).map(|i| i.to_string()).collect(), None).unwrap();
         q.set_modes(modes);
         q
+    }
+    #[test]
+    fn the_round_in_progress_is_the_last_without_repeat() {
+        let on = Modes { random: true, repeat: true, ..Default::default() };
+        let mut q = queue(4, on);
+        assert_eq!(play(&mut q, 4).len(), 4);
+        assert!(q.upcoming().is_some());
+        q.set_modes(Modes { repeat: false, ..on });
+        assert_eq!(q.upcoming(), None);
+        q.set_modes(on);
+        assert!(q.upcoming().is_some_and(|n| Some(n) != q.current));
+        assert_eq!(q.order.len(), 5);
     }
     fn uris(q: &Queue) -> String {
         q.items().iter().map(|i| i.uri.as_str()).collect()

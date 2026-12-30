@@ -4,13 +4,19 @@ use super::pipe::{pipe, unless_cancelled, Cancel, Receiver, Sender};
 use super::ts::Demuxer;
 use super::url::Url;
 use super::{http, Stream, MAX_PLAYLIST};
-use std::io::{Error, Read, Result};
-use std::time::Duration;
+use std::io::{Error, ErrorKind, Read, Result};
+use std::time::{Duration, Instant};
 
 /// This many files behind the newest, as the standard asks for.
 const BEHIND: usize = 3;
 const MAX_SEGMENT: u64 = 64 * 1024 * 1024;
-const TRIES: u32 = 4;
+const TRIES: u32 = 3;
+/// A station without anything new for so long is given up.
+const PATIENCE: Duration = Duration::from_secs(40);
+/// No single file takes this long on a line that can carry the station.
+const MAX_LOADING: Duration = Duration::from_secs(60);
+/// So many files behind is not a slow server any more.
+const FAR_BEHIND: u64 = 20;
 
 #[derive(Debug, Default, PartialEq)]
 struct Playlist {
@@ -92,27 +98,22 @@ fn parse(text: &str) -> Playlist {
     list
 }
 
-fn load(url: &Url, most: u64) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    http::get(url, 0)?.take(most).read_to_end(&mut data)?;
-    Ok(data)
-}
-
-/// Load, but not only once.
-fn load_again(url: &Url, most: u64, sender: &Sender) -> Result<Vec<u8>> {
-    let mut wait = 250;
-    for _ in 1..TRIES {
-        match load(url, most) {
-            Ok(data) => return Ok(data),
-            Err(e) => log::info!("{}: {e}; trying again", url.host),
+/// `gone` tells that nobody waits for it any more.
+fn load(url: &Url, most: u64, gone: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+    let start = Instant::now();
+    let mut answer = http::get(url, 0)?.take(most);
+    let (mut data, mut buffer) = (Vec::new(), [0; 16 * 1024]);
+    loop {
+        if gone() || start.elapsed() > MAX_LOADING {
+            return Err(ErrorKind::TimedOut.into());
         }
-        sender.sleep(Duration::from_millis(wait));
-        wait *= 3;
-        if sender.is_closed() {
-            break;
+        match answer.read(&mut buffer) {
+            Ok(0) => return Ok(data),
+            Ok(n) => data.extend(&buffer[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
-    load(url, most)
 }
 
 /// Bare AAC files start with a tag that says when they were made.
@@ -132,19 +133,27 @@ struct Station {
     /// The number of the next file.
     next: u64,
     demuxer: Option<Demuxer>,
+    /// How often the server refused the next file.
+    refused: u32,
+    /// How many playlists in a row were older than what was played.
+    old: u32,
 }
 
 impl Station {
     /// The next file's sound; None if there is no new one yet.
-    fn segment(&mut self, sender: Option<&Sender>) -> Result<Option<Vec<u8>>> {
+    fn segment(&mut self, gone: &dyn Fn() -> bool) -> Result<Option<Vec<u8>>> {
         // Too slow, and the file is gone: go on with the oldest there is.
         let Some((number, address)) = self.list.segments.iter().find(|(n, _)| *n >= self.next).cloned() else { return Ok(None) };
-        let url = self.url.join(&address)?;
-        let data = match sender {
-            Some(sender) => load_again(&url, MAX_SEGMENT, sender)?,
-            None => load(&url, MAX_SEGMENT)?,
-        };
-        self.next = number + 1;
+        let data = self.url.join(&address).and_then(|url| load(&url, MAX_SEGMENT, gone)).inspect_err(|e| {
+            if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) {
+                self.refused += 1;
+                if self.refused == TRIES {
+                    // It will not come. Better a gap than the end.
+                    (self.next, self.refused) = (number + 1, 0);
+                }
+            }
+        })?;
+        (self.next, self.refused) = (number + 1, 0);
         if self.demuxer.is_none() && self.list.map.is_none() && Demuxer::is_ts(&data) {
             self.demuxer = Some(Demuxer::default());
         }
@@ -154,29 +163,55 @@ impl Station {
         }))
     }
 
+    /// Load the playlist again.
+    fn reload(&mut self, gone: &dyn Fn() -> bool) -> Result<()> {
+        let text = load(&self.url, MAX_PLAYLIST, gone)?;
+        let list = parse(&String::from_utf8_lossy(&text));
+        let Some(end) = list.segments.last().map(|(n, _)| n + 1) else {
+            return Err(Error::other("the station's playlist is empty"));
+        };
+        self.list = list;
+        if end >= self.next {
+            self.old = 0;
+            return Ok(());
+        }
+        // One of several servers can be a little behind. If all are, or it is
+        // far behind, the station has started to count anew.
+        self.old += 1;
+        if self.next - end > FAR_BEHIND || self.old >= 3 {
+            self.next = self.list.segments[self.list.segments.len().saturating_sub(BEHIND)].0;
+            (self.old, self.refused) = (0, 0);
+        }
+        Ok(())
+    }
+
     fn run(&mut self, sender: &Sender) -> Result<()> {
-        let mut quiet = 0;
-        while !sender.is_closed() {
-            if let Some(sound) = self.segment(Some(sender))? {
-                sender.send(&sound);
-                quiet = 0;
-                continue;
+        let gone = || sender.is_closed();
+        let (mut played, mut failures, mut trouble) = (Instant::now(), 0, None);
+        while !gone() {
+            let wait = match self.segment(&gone) {
+                Ok(Some(sound)) => {
+                    sender.send(&sound);
+                    (played, failures, trouble) = (Instant::now(), 0, None);
+                    continue;
+                }
+                Ok(None) if self.list.ended => break,
+                Ok(None) => self.list.target * 500,
+                Err(e) => {
+                    log::info!("{}: {e}; trying again", self.url.host);
+                    trouble = Some(e);
+                    failures += 1;
+                    125 << failures.min(5)
+                }
+            };
+            // Nothing for so long: it has ended without saying so.
+            if played.elapsed() > PATIENCE.max(Duration::from_secs(self.list.target * 10)) {
+                return Err(trouble.unwrap_or_else(|| Error::other("the station sends nothing new")));
             }
-            if self.list.ended {
-                break;
-            }
-            // Nothing new for ten times the length of a file: it has ended
-            // without saying so.
-            quiet += 1;
-            if quiet > 20 {
-                return Err(Error::other("the station sends nothing new"));
-            }
-            sender.sleep(Duration::from_millis(self.list.target * 500));
-            let text = load_again(&self.url, MAX_PLAYLIST, sender)?;
-            self.list = parse(&String::from_utf8_lossy(&text));
-            // It started to count anew.
-            if self.list.segments.last().is_some_and(|(n, _)| *n + 1 < self.next) {
-                self.next = 0;
+            sender.sleep(Duration::from_millis(wait));
+            if !self.list.ended && !gone() && let Err(e) = self.reload(&gone) {
+                log::info!("{}: {e}; trying again", self.url.host);
+                trouble = Some(e);
             }
         }
         Ok(())
@@ -186,11 +221,13 @@ impl Station {
 /// `text` was loaded from `base`. Returns the sound, and what it is.
 pub fn open(base: &Url, text: String, cancel: &Cancel) -> Result<(Receiver, &'static str, Stream)> {
     let base = base.clone();
+    let left = cancel.clone();
     let (mut station, first, kind) = unless_cancelled(cancel, move || {
+        let gone = || left.is_cancelled();
         let (url, text) = match variant(&text) {
             Some(address) => {
                 let url = base.join(&address)?;
-                let text = load(&url, MAX_PLAYLIST)?;
+                let text = load(&url, MAX_PLAYLIST, &gone)?;
                 (url, String::from_utf8_lossy(&text).into_owned())
             }
             None => (base, text),
@@ -205,11 +242,11 @@ pub fn open(base: &Url, text: String, cancel: &Cancel) -> Result<(Receiver, &'st
         let start = if list.ended { 0 } else { list.segments.len().saturating_sub(BEHIND) };
         let next = list.segments.get(start).ok_or_else(|| Error::other("the station's playlist is empty"))?.0;
         let mut first = match &list.map {
-            Some(map) => load(&url.join(map)?, MAX_SEGMENT)?,
+            Some(map) => load(&url.join(map)?, MAX_SEGMENT, &gone)?,
             None => Vec::new(),
         };
-        let mut station = Station { url, list, next, demuxer: None };
-        first.extend(station.segment(None)?.unwrap_or_default());
+        let mut station = Station { url, list, next, demuxer: None, refused: 0, old: 0 };
+        first.extend(station.segment(&gone)?.unwrap_or_default());
         let kind = match (&station.demuxer, &station.list.map) {
             (Some(demuxer), _) => demuxer.kind().ok_or_else(|| Error::other("no sound ampd can play in this station"))?,
             (None, Some(_)) => "mp4",

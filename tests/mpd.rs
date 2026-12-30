@@ -350,7 +350,7 @@ fn cover_art_comes_in_pieces() {
 
 #[test]
 fn a_password_gives_its_permissions() {
-    let access = Access { passwords: vec![("secret".into(), Access::parse("read,add,control,admin").unwrap())], default: Access::parse("read").unwrap() };
+    let access = Access { passwords: vec![("secret".into(), Access::parse("read,add,control,admin").unwrap())], default: Access::parse("read").unwrap(), ..Access::default() };
     let d = start(music(), access, None);
     let mut c = Raw::new(&d);
     assert_eq!(c.ask("clear"), ["ACK [4@0] {clear} you don't have permission for \"clear\""]);
@@ -501,4 +501,137 @@ fn searching_the_queue_and_the_rest() {
     assert_eq!(c.ask("replay_gain_status"), ["replay_gain_mode: album"]);
     assert_eq!(c.ask("replay_gain_mode foo"), ["ACK [2@0] {replay_gain_mode} Unrecognized replay gain mode"]);
     assert_eq!(c.ask("listpartitions"), ["partition: default"]);
+}
+
+fn patient(patience: Duration) -> Daemon {
+    start(music(), Access { patience, ..Access::default() }, None)
+}
+
+/// A page in anybody's browser can send a request with such a body.
+#[test]
+fn a_web_page_cannot_give_commands() {
+    let d = daemon();
+    for head in ["POST / HTTP/1.1\r\nHost: x\r\n\r\n", "command_list_begin\nPOST / HTTP/1.1\r\n\r\ncommand_list_end\n"] {
+        let mut web = TcpStream::connect(d.addr).unwrap();
+        web.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = web.write_all(format!("{head}add abba\nsetvol 100\n").as_bytes());
+        let mut answer = Vec::new();
+        let _ = web.read_to_end(&mut answer);
+        let mut c = Raw::new(&d);
+        assert_eq!((c.get("status", "volume"), c.get("status", "playlistlength")), (vec!["40".into()], vec!["0".into()]));
+    }
+}
+
+/// It takes memory although it has no text.
+#[test]
+fn a_command_list_of_empty_lines_ends() {
+    let d = daemon();
+    let mut c = Raw::new(&d);
+    c.send("command_list_begin");
+    let lines = vec![b'\n'; 1 << 20];
+    let refused = (0..20).any(|_| c.0.get_mut().write_all(&lines).is_err());
+    assert!(refused, "20 million commands were taken");
+}
+
+#[test]
+fn a_filter_cannot_take_all_memory() {
+    let d = daemon();
+    let mut c = Raw::new(&d);
+    assert_eq!(c.ask(r#"count "(title =~ 'W.*loo')""#)[0], "songs: 1");
+    let many: Vec<String> = (0..9).map(|i| format!("(title !~ 'x{i}')")).collect();
+    assert!(c.ask(&format!("count \"({})\"", many.join(" AND ")))[0].starts_with("ACK [2@0] {count}"));
+    assert!(c.ask(r#"count "(title =~ '\\\\w{100}')""#)[0].starts_with("ACK [2@0] {count} Bad regular expression"));
+}
+
+#[test]
+fn addresses_have_a_limit() {
+    let d = daemon();
+    let mut c = Raw::new(&d);
+    assert!(c.ask(&format!("add http://h/{}", "a".repeat(4000))).is_empty());
+    for command in ["add", "addid", "load", "playlistadd x"] {
+        let reply = c.ask(&format!("{command} http://h/{}", "a".repeat(9000)));
+        assert!(reply[0].starts_with("ACK [2@0]"), "{command}: {reply:?}");
+    }
+}
+
+#[test]
+fn silent_clients_are_let_go_but_not_those_that_wait() {
+    let d = patient(Duration::from_millis(300));
+    let (mut silent, mut waiting, mut half) = (Raw::new(&d), Raw::new(&d), Raw::new(&d));
+    waiting.send("idle options");
+    half.0.get_mut().write_all(b"sta").unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!((silent.line(), half.line()), (String::new(), String::new()));
+    Raw::new(&d).ask("random 1");
+    assert_eq!(waiting.answer(), ["changed: options"]);
+}
+
+/// One change, one event, however many addresses are served.
+#[test]
+fn two_listeners_announce_a_change_once() {
+    let music = music();
+    let (lib, dir) = (Arc::new(music.scanned()), music.dir());
+    let player = Player::new(Arc::new(move |u: &str, c: &Cancel| ampd::source::open(&dir, u, c)), Box::new(Null::default()));
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let server = Server::new(lib.clone(), Arc::new(player), None, Access::default(), music.tmp.path().join("p"), &music.tmp.path().join("s.db")).unwrap();
+    let mut addr = None;
+    for _ in 0..3 {
+        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        addr = Some(listener.local_addr().unwrap());
+        runtime.spawn(server.clone().serve(listener));
+    }
+    let d = Daemon { addr: addr.unwrap(), _runtime: runtime, _music: music, lib };
+    let (mut a, mut b) = (Raw::new(&d), Raw::new(&d));
+    for i in 0..10 {
+        a.send("idle options");
+        b.ask(&format!("random {}", (i + 1) % 2));
+        assert_eq!(a.answer(), ["changed: options"]);
+        a.send("idle options");
+        std::thread::sleep(Duration::from_millis(20));
+        a.send("noidle");
+        assert!(a.answer().is_empty(), "announced twice");
+    }
+}
+
+#[test]
+fn all_addresses_of_both_kinds_can_be_served() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let four = ampd::server::listen("0.0.0.0:0".parse().unwrap(), true).unwrap();
+        let port = four.local_addr().unwrap().port();
+        ampd::server::listen(format!("[::]:{port}").parse().unwrap(), true).unwrap();
+    });
+}
+
+/// Ratings are nice to have. Music plays without them.
+#[test]
+fn damaged_stickers_are_put_aside() {
+    let music = music();
+    std::fs::write(music.tmp.path().join("stickers.db"), "no database at all, but long enough to be looked at".repeat(50)).unwrap();
+    let d = start(music, Access::default(), None);
+    assert!(Raw::new(&d).ask("sticker set song mix/3.flac rating 5").is_empty());
+    assert!(d._music.tmp.path().join("stickers.db.broken").exists());
+}
+
+/// It comes in small pieces; the file is read once.
+#[test]
+fn a_cover_in_pieces_is_one_picture() {
+    let d = daemon();
+    let file = d._music.dir().join("abba/gold/cover.jpg");
+    let want = std::fs::read(&file).unwrap();
+    let mut c = Raw::new(&d);
+    c.ask("binarylimit 64");
+    let mut got: Vec<u8> = Vec::new();
+    while got.len() < want.len() {
+        c.send(&format!("albumart abba/gold/1.flac {}", got.len()));
+        assert_eq!(c.line(), format!("size: {}", want.len()));
+        let n: usize = c.line().strip_prefix("binary: ").unwrap().parse().unwrap();
+        let mut piece = vec![0; n + 1];
+        c.0.read_exact(&mut piece).unwrap();
+        got.extend(&piece[..n]);
+        assert_eq!(c.line(), "OK");
+        // Only the first piece needs the file.
+        let _ = std::fs::remove_file(&file);
+    }
+    assert!(got == want);
 }

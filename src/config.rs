@@ -4,6 +4,7 @@
 use crate::server::{Access, Permissions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -74,6 +75,7 @@ pub fn parse(text: &str) -> Result<Settings, String> {
     // The kind of the block a line is in, and what was set there.
     let mut block: Option<(String, Vec<(String, String)>)> = None;
     let mut have_output = false;
+    let mut patience = Access::default().patience;
     for (number, line) in text.lines().enumerate() {
         let failed = |e: String| format!("line {}: {e}", number + 1);
         let line = line.trim();
@@ -113,6 +115,10 @@ pub fn parse(text: &str) -> Result<Settings, String> {
                 let (password, list) = value.rsplit_once('@').ok_or_else(|| failed("password needs the form \"PASSWORD@PERMISSIONS\"".into()))?;
                 passwords.push((password.to_string(), Access::parse(list).map_err(failed)?));
             }
+            "connection_timeout" => {
+                let seconds: u64 = value.parse().map_err(|_| failed(format!("not a number of seconds: {value}")))?;
+                patience = Duration::from_secs(seconds.max(1));
+            }
             "playlist_directory" => settings.playlist_dir = Some(value.into()),
             "replaygain" => {
                 settings.replay_gain.mode = crate::replay_gain::Mode::parse(&value).ok_or_else(|| failed(format!("not a ReplayGain mode: {value}")))?;
@@ -143,7 +149,7 @@ pub fn parse(text: &str) -> Result<Settings, String> {
     }
     // Who sets a password means to keep others out.
     let open = if passwords.is_empty() { Permissions::ALL } else { Permissions::NONE };
-    settings.access = Access { passwords, default: default.unwrap_or(open) };
+    settings.access = Access { passwords, default: default.unwrap_or(open), patience };
     Ok(settings)
 }
 
@@ -164,6 +170,7 @@ mod tests {
             default_permissions "read"
             zeroconf_name "Player"
             replaygain "album"
+            connection_timeout "20"
             replaygain_preamp "-3"
             input {
                 plugin "curl"
@@ -183,6 +190,7 @@ mod tests {
         assert_eq!(s.listen, ["127.0.0.1:6601".parse().unwrap(), "[::1]:6601".parse().unwrap()]);
         assert_eq!(s.access.passwords, [("pa@ss".to_string(), Access::parse("read,add").unwrap())]);
         assert_eq!(s.access.default, Permissions::READ);
+        assert_eq!(s.access.patience, Duration::from_secs(20));
         assert_eq!((s.replay_gain.mode.name(), s.replay_gain.preamp), ("album", -3.0));
         assert_eq!((s.device.as_str(), s.mixer_control.as_deref()), ("hw:1", Some("Digital")));
     }

@@ -19,7 +19,8 @@ fn shares_are_linked_and_the_users_files_are_left_alone() {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(music.join("mine/a.flac"), "x").unwrap();
-    symlink(t.join("gone"), music.join("dead")).unwrap();
+    symlink(shares.join("gone"), music.join("dead")).unwrap();
+    symlink("/media/usb/not-plugged-in", music.join("usb")).unwrap();
     symlink(music.join("own"), music.join("alive")).unwrap();
     std::fs::write(home.join("etc/mpd.conf"), format!("music_directory\t\"{}\"\n", music.display())).unwrap();
     let list = format!("printf '%s\\n' '{0}/nas one' '{0}/mine' '{0}/not-mounted'", shares.display());
@@ -29,7 +30,7 @@ fn shares_are_linked_and_the_users_files_are_left_alone() {
     tool(&bin, "ampd", "printf '<%s>' \"$@\"");
     let run = |arg: &[&str]| {
         let path = format!("{}:/usr/bin:/bin", bin.display());
-        let out = Command::new("packaging/start-ampd").args(arg).env("PATH", path).env("HOME", &home)
+        let out = Command::new("packaging/start-ampd").args(arg).env("PATH", path).env("HOME", &home).env("AMPD_SHARES", &shares)
             .env("AMPD", bin.join("ampd")).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
@@ -39,6 +40,7 @@ fn shares_are_linked_and_the_users_files_are_left_alone() {
     assert_eq!(std::fs::read_link(music.join("nas one")).unwrap(), shares.join("nas one"));
     assert!(music.join("mine/a.flac").is_file(), "a folder of the same name is never replaced");
     assert_eq!(std::fs::read_dir(music.join("mine")).unwrap().count(), 1, "nor gets anything put into it");
+    assert!(music.join("usb").is_symlink(), "the link of the user, whose disk comes back");
     assert!(!music.join("dead").is_symlink() && music.join("alive").is_symlink());
     assert!(!music.join("not-mounted").is_symlink());
 

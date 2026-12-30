@@ -13,7 +13,8 @@ mod text;
 mod types;
 
 pub use cover::Image;
-pub use select::{Entry, Filter, Match, Sort, Tag};
+pub(crate) use db::{is_damage, put_aside};
+pub use select::{pattern, Entry, Filter, Match, Sort, Tag};
 pub use split::DEFAULT_SEPARATORS;
 pub use types::*;
 
@@ -61,6 +62,7 @@ pub struct Library {
     readers: Mutex<Vec<Connection>>,
     events: broadcast::Sender<Event>,
     scanning: AtomicBool,
+    damaged: AtomicBool,
     /// When the last scan ended, in seconds since 1970.
     updated: AtomicU64,
     requested: Mutex<Requested>,
@@ -87,6 +89,7 @@ impl Library {
             readers: Mutex::new(Vec::new()),
             events: broadcast::channel(64).0,
             scanning: AtomicBool::new(false),
+            damaged: AtomicBool::new(false),
             updated: AtomicU64::new(changed.map_or(0, unix)),
             requested: Mutex::default(),
         })
@@ -98,6 +101,12 @@ impl Library {
 
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::SeqCst)
+    }
+
+    /// A scan found the database damaged. It is rebuilt when the library is
+    /// opened the next time.
+    pub fn is_damaged(&self) -> bool {
+        self.damaged.load(Ordering::SeqCst)
     }
 
     /// When the last scan ended, in seconds since 1970.

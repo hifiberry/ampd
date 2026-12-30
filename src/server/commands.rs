@@ -195,6 +195,9 @@ impl Server {
         let Some((_, needed, least, most)) = COMMANDS.iter().find(|c| c.0 == name) else {
             return (String::new(), Err(Ack::new(Code::Unknown, format!("unknown command \"{name}\""))));
         };
+        if !matches!(name.as_str(), "albumart" | "readpicture") {
+            client.cover = None;
+        }
         let result = if !client.permissions.contains(*needed) {
             Err(Ack::new(Code::Permission, format!("you don't have permission for \"{name}\"")))
         } else if args.len() < *least {
@@ -572,8 +575,12 @@ impl Server {
             }
             "albumart" | "readpicture" => {
                 let offset = number::<u32>(second)? as usize;
-                let track = self.lib.song(first)?;
+                // It is asked for in small pieces, one after the other.
+                let key = format!("{name} {first}");
+                let kept = client.cover.take().filter(|(k, _)| *k == key).map(|(_, image)| image);
+                let track = if kept.is_some() { None } else { self.lib.song(first)? };
                 let image = match (name, &track) {
+                    _ if kept.is_some() => kept,
                     ("albumart", Some(t)) => self.lib.folder_cover(&t.path),
                     ("readpicture", Some(t)) => self.lib.embedded_cover(&t.path),
                     ("readpicture", None) => return Err(no_such_song()),
@@ -593,6 +600,9 @@ impl Server {
                 out.pair("binary", piece.len());
                 out.bytes(piece);
                 out.push("\n");
+                if offset + piece.len() < image.data.len() {
+                    client.cover = Some((key, image));
+                }
             }
             "update" | "rescan" => {
                 if name == "rescan" {
@@ -833,6 +843,9 @@ const DECODERS: &[(&str, &[&str], &[&str])] = &[
 
 /// Only the network: a file outside the library is nobody's business.
 fn address(uri: &str) -> Result<()> {
+    if uri.len() > 8192 {
+        return Err(Ack::argument("The address is too long"));
+    }
     if crate::source::is_url(uri) { Ok(()) } else { Err(Ack::argument("Unsupported URI scheme")) }
 }
 

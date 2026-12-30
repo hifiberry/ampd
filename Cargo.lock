@@ -65,6 +65,7 @@ dependencies = [
  "rusty_aac",
  "serde",
  "serde_json",
+ "socket2",
  "symphonia",
  "tempfile",
  "thiserror",

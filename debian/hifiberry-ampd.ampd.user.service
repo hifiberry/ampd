@@ -9,5 +9,3 @@ RestartSec=10
 
 [Install]
 WantedBy=default.target
-# What looks for MPD's unit finds this one.
-Alias=mpd.service

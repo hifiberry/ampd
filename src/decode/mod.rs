@@ -57,6 +57,10 @@ enum Codec {
 /// Damaged packets in a row after which a song is given up.
 const MAX_BAD_PACKETS: u32 = 50;
 
+/// What a device could play. Anything else is damage, and would cost memory.
+const MAX_RATE: u32 = 768_000;
+const MAX_CHANNELS: u32 = 8;
+
 /// A lossy decoder starting in the middle needs a moment to be right, so a
 /// seek goes this much further back and leaves the start out.
 const PREROLL_MS: u64 = 120;
@@ -113,7 +117,7 @@ impl Codec {
     }
 
     /// None for a packet that is damaged. Frames the encoder added are cut.
-    fn decode(&mut self, packet: &Packet, bits: u32) -> Result<Option<Block>> {
+    fn decode(&mut self, packet: &Packet, bits: u32) -> Option<Block> {
         let (rate, channels, mut samples) = match self {
             Codec::Symphonia(decoder) => match decoder.decode(packet) {
                 Ok(buffer) => {
@@ -122,26 +126,26 @@ impl Codec {
                     let spec = buffer.spec();
                     let format = Format { rate: spec.rate(), channels: spec.channels().count() as u32, bits };
                     // Symphonia has cut it already.
-                    return Ok(Some(Block { format, samples }));
+                    return Some(Block { format, samples });
                 }
-                Err(SymphoniaError::DecodeError(e)) => {
+                // Whatever it says, the file was read: only this packet is bad.
+                Err(e) => {
                     log::debug!("damaged packet: {e}");
-                    return Ok(None);
+                    return None;
                 }
-                Err(e) => return Err(read(e)),
             },
             Codec::Aac(decoder) => match decoder.decode(&packet.data, None) {
                 Ok(audio) => (audio.sample_rate, u32::from(audio.channels), to_i32(&audio.samples)),
                 Err(e) => {
                     log::debug!("damaged packet: {e}");
-                    return Ok(None);
+                    return None;
                 }
             },
             Codec::Opus(decoder, channels) => match decoder.decode_packet(&packet.data) {
                 Ok(samples) => (48_000, *channels, to_i32(&samples)),
                 Err(e) => {
                     log::debug!("damaged packet: {e:?}");
-                    return Ok(None);
+                    return None;
                 }
             },
         };
@@ -149,7 +153,7 @@ impl Codec {
         let end = samples.len().saturating_sub(packet.trim_end.get() as usize * width);
         samples.truncate(end);
         samples.drain(..(packet.trim_start.get() as usize * width).min(end));
-        Ok(Some(Block { format: Format { rate, channels, bits }, samples }))
+        Some(Block { format: Format { rate, channels, bits }, samples })
     }
 }
 
@@ -231,29 +235,38 @@ impl Decoder {
                     self.next_stream()?;
                     continue;
                 }
+                // Damage between packets, as where a station was cut.
+                Err(e @ (SymphoniaError::DecodeError(_) | SymphoniaError::Unsupported(_))) => {
+                    log::debug!("damaged stream: {e}");
+                    self.damaged()?;
+                    continue;
+                }
                 Err(e) => return Err(read(e)),
             };
             if packet.track_id != self.track {
                 continue;
             }
-            let Some(mut block) = self.codec.decode(&packet, self.format.bits)? else {
-                self.bad += 1;
-                if self.bad > MAX_BAD_PACKETS {
-                    return Err(read("too many damaged packets"));
-                }
+            let Some(mut block) = self.codec.decode(&packet, self.format.bits) else {
+                self.damaged()?;
                 continue;
             };
             self.bad = 0;
+            if block.samples.is_empty() {
+                continue;
+            }
+            if !(1..=MAX_RATE).contains(&block.format.rate) || !(1..=MAX_CHANNELS).contains(&block.format.channels) {
+                return Err(Error::Unsupported);
+            }
             let width = block.format.channels.max(1) as usize;
             let frames = (block.samples.len() / width) as u64;
             let mut cut = 0;
             if let Some(end) = self.end {
-                let keep = self.frames(end - packet.pts.get(), block.format.rate).min(frames);
+                let keep = self.frames(end.saturating_sub(packet.pts.get()), block.format.rate).min(frames);
                 block.samples.truncate(keep as usize * width);
             }
             let frames = (block.samples.len() / width) as u64;
             if let Some(from) = self.from {
-                cut = self.frames(from - packet.pts.get(), block.format.rate).min(frames);
+                cut = self.frames(from.saturating_sub(packet.pts.get()), block.format.rate).min(frames);
                 if cut < frames {
                     self.from = None;
                 }
@@ -265,8 +278,15 @@ impl Decoder {
         }
     }
 
+    fn damaged(&mut self) -> Result<()> {
+        self.bad += 1;
+        if self.bad > MAX_BAD_PACKETS { Err(read("too many damaged packets")) } else { Ok(()) }
+    }
+
     /// An Ogg station starts a new stream with each song, and its clock anew.
     fn next_stream(&mut self) -> Result<()> {
+        // The reader keeps the tags of every song, with their pictures.
+        while self.reader.metadata().pop().is_some() {}
         let track = self.reader.default_track(TrackType::Audio).ok_or(Error::Unsupported)?;
         self.params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(Error::Unsupported)?.clone();
         (self.track, self.time_base) = (track.id, track.time_base);
@@ -286,6 +306,8 @@ impl Decoder {
 
     pub fn seek(&mut self, to_ms: u64) -> Result<()> {
         let track_id = self.track;
+        // Longer than any music, and short enough to calculate with.
+        let to_ms = to_ms.min(1 << 40);
         let to = |ms: u64| SeekTo::Time { time: Time::from_millis(ms as i64), track_id: Some(track_id) };
         self.reader.seek(SeekMode::Accurate, to(to_ms.saturating_sub(PREROLL_MS))).map_err(read)?;
         match &mut self.codec {

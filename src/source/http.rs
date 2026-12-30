@@ -7,7 +7,7 @@ use super::{Stream, Tags};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use symphonia::core::io::MediaSource;
 
 const CONNECT: Duration = Duration::from_secs(8);
@@ -15,8 +15,12 @@ const CONNECT: Duration = Duration::from_secs(8);
 const SILENCE: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: u32 = 8;
 const MAX_HEAD: u64 = 64 * 1024;
-/// Waits before calling a lost station again. After the last, it is given up.
-const AGAIN: [u64; 6] = [100, 500, 1000, 2000, 4000, 8000];
+/// Waits before calling again when the line was lost. After the last, the
+/// station or file is given up.
+const AGAIN: [u64; 8] = [100, 500, 1000, 2000, 4000, 8000, 8000, 8000];
+/// A station that gave this much, or for this long, was really there.
+const SOME_SOUND: usize = 64 * 1024;
+const SOME_TIME: Duration = Duration::from_secs(5);
 
 enum Line {
     Plain(TcpStream),
@@ -126,7 +130,16 @@ pub fn get(url: &Url, from: u64) -> Result<Answer> {
             (200, _) if from == 0 => return Ok(answer),
             (206, _) => return Ok(answer),
             (200, _) => return Err(Error::new(ErrorKind::Unsupported, "the server only sends the file from its start")),
-            (status, _) => return Err(Error::new(ErrorKind::NotFound, format!("the server answered {status}"))),
+            (status, _) => {
+                let kind = match status {
+                    404 => ErrorKind::NotFound,
+                    // Too slow, too often: that passes.
+                    408 | 429 => ErrorKind::Other,
+                    400..500 => ErrorKind::PermissionDenied,
+                    _ => ErrorKind::Other,
+                };
+                return Err(Error::new(kind, format!("the server answered {status}")));
+            }
         }
     }
     Err(Error::other("the server sends us in circles"))
@@ -184,13 +197,13 @@ impl Answer {
 
     /// The size line before a chunk. None behind the last chunk.
     fn next_chunk(&mut self) -> Result<Option<u64>> {
-        loop {
+        // One empty line is the end of the chunk before.
+        for _ in 0..2 {
             let mut size = Vec::new();
             if (&mut self.line).take(1024).read_until(b'\n', &mut size)? == 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
             let size = text(size.trim_ascii());
-            // The line break behind the chunk before.
             if size.is_empty() {
                 continue;
             }
@@ -198,6 +211,7 @@ impl Answer {
             let size = u64::from_str_radix(size, 16).map_err(|_| Error::other("a damaged answer"))?;
             return Ok((size > 0).then_some(size));
         }
+        Err(Error::other("a damaged answer"))
     }
 }
 
@@ -303,7 +317,7 @@ impl Read for File {
                     return Ok(n);
                 }
                 result => {
-                    self.cancel_or(result.err().unwrap_or(ErrorKind::UnexpectedEof.into()))?;
+                    self.lost(result.err().unwrap_or(ErrorKind::ConnectionReset.into()))?;
                 }
             }
         }
@@ -312,12 +326,13 @@ impl Read for File {
 
 impl File {
     /// A lost line is taken up again, if the server can do that.
-    fn cancel_or(&mut self, e: Error) -> Result<()> {
+    fn lost(&mut self, e: Error) -> Result<()> {
         self.failures += 1;
-        if self.cancel.is_cancelled() || self.failures > 3 || !(self.seekable || self.at == 0) {
-            return Err(e);
-        }
+        let refused = matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported);
+        let wait = AGAIN.get(self.failures - 1).filter(|_| !refused && (self.seekable || self.at == 0));
+        let Some(wait) = wait.filter(|_| !self.cancel.is_cancelled()) else { return Err(e) };
         log::info!("{}: {e}; going on from byte {}", self.url.host, self.at);
+        self.cancel.sleep(Duration::from_millis(*wait));
         Ok(())
     }
 }
@@ -423,13 +438,16 @@ pub fn live(mut answer: Answer, cancel: &Cancel) -> (Receiver, Stream) {
     let stream = Stream { tags: Arc::new(std::sync::Mutex::new(Tags { name, title: None })) };
     let (tags, url, station) = (stream.clone(), answer.url.clone(), answer.is_station());
     let run = move || {
+        let mut tries = 0;
         let result = loop {
+            let (start, mut got) = (Instant::now(), 0);
             let mut titles = Titles::new(&answer);
             let mut buffer = [0; 16 * 1024];
             let ended = loop {
                 match answer.read(&mut buffer) {
                     Ok(0) => break Ok(()),
                     Ok(n) => {
+                        got += n;
                         if !titles.split(&buffer[..n], &tags, |sound| sender.send(sound)) {
                             break Ok(());
                         }
@@ -438,11 +456,18 @@ pub fn live(mut answer: Answer, cancel: &Cancel) -> (Receiver, Stream) {
                     Err(e) => break Err(e),
                 }
             };
-            if sender.is_closed() || (ended.is_ok() && !station) {
-                break ended;
+            if sender.is_closed() {
+                break Ok(());
+            }
+            if !station {
+                // A file whose length was not told may end like a lost line.
+                break ended.or_else(|e| if e.kind() == ErrorKind::UnexpectedEof { Ok(()) } else { Err(e) });
+            }
+            if got >= SOME_SOUND || start.elapsed() >= SOME_TIME {
+                tries = 0;
             }
             log::info!("{}: {}; calling again", url.host, ended.err().map_or("the line was closed".into(), |e| e.to_string()));
-            match again(&url, &sender) {
+            match again(&url, &sender, &mut tries) {
                 Ok(next) => answer = next,
                 Err(e) => break Err(e),
             }
@@ -455,17 +480,19 @@ pub fn live(mut answer: Answer, cancel: &Cancel) -> (Receiver, Stream) {
     (receiver, stream)
 }
 
-fn again(url: &Url, sender: &Sender) -> Result<Answer> {
-    let mut last = Error::other("the station is gone");
-    for wait in AGAIN {
-        sender.sleep(Duration::from_millis(wait));
+/// Call a lost station again. `tries` counts the calls since it last played.
+fn again(url: &Url, sender: &Sender, tries: &mut usize) -> Result<Answer> {
+    let mut last = Error::other("the station sends nothing");
+    while let Some(wait) = AGAIN.get(*tries) {
+        *tries += 1;
+        sender.sleep(Duration::from_millis(*wait));
         if sender.is_closed() {
             break;
         }
         match get(url, 0) {
             Ok(answer) => return Ok(answer),
-            // It answered, and the answer is no.
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+            // Not 404: a station whose source comes back is not there for a while.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(e),
             Err(e) => last = e,
         }
     }

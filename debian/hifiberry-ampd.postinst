@@ -4,9 +4,11 @@ set -e
 if [ "$1" = configure ]; then
     # The player runs as a user of the group audio.
     for dir in /var/lib/mpd /var/lib/mpd/music /var/lib/mpd/playlists /var/lib/ampd; do
-        [ -d "$dir" ] || mkdir -p "$dir"
-        chgrp audio "$dir"
-        chmod g+rwx "$dir"
+        # The music may be a link to a disk that is not there now, or on one
+        # that knows no groups.
+        [ -d "$dir" ] || [ -L "$dir" ] || mkdir -p "$dir"
+        [ -d "$dir" ] || continue
+        chgrp audio "$dir" && chmod g+rwx "$dir" || echo "the group audio got no access to $dir" >&2
     done
 fi
 
