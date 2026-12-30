@@ -1,9 +1,9 @@
 use ampd::config::{self, Settings};
-use ampd::decode::{self, Decoder};
 use ampd::library::{Config, Library};
 use ampd::output::{Mixer, Null, Output};
 use ampd::player::{Player, State};
 use ampd::server::Server;
+use ampd::source::{self, Cancel};
 use ampd::state;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -104,7 +104,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let (output, mixer) = sound(args.silent, &settings)?;
     let lib = Arc::new(Library::open(Config::new(&music_dir, &args.db))?);
-    let player = Arc::new(Player::new(Arc::new(move |uri: &str| open(&music_dir, uri)), output));
+    let player = Arc::new(Player::new(Arc::new(move |uri: &str, cancel: &Cancel| source::open(&music_dir, uri, cancel)), output));
     let server = Server::new(lib.clone(), player.clone(), mixer, settings.access);
 
     let state_file = args.db.with_file_name("state.json");
@@ -146,14 +146,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The library names songs by their path below the music folder.
-fn open(music_dir: &std::path::Path, uri: &str) -> decode::Result<Decoder> {
-    let file = std::fs::File::open(music_dir.join(uri)).map_err(|e| decode::Error::Read(e.into()))?;
-    Decoder::open(Box::new(file), uri.rsplit_once('.').map(|(_, extension)| extension))
-}
-
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,symphonia=error")).init();
     let args = match args(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(e) => {

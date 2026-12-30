@@ -1,10 +1,10 @@
 mod common;
-use ampd::decode::{Decoder, Format};
+use ampd::decode::Format;
 use ampd::output::{self, Output};
 use ampd::player::{Player, State};
 use ampd::queue::{Mode, Modes};
+use ampd::source::{self, Cancel};
 use common::fixture;
-use std::fs::File;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,7 @@ impl Output for Recorder {
 fn player(songs: &[&str]) -> (Player, Recorder) {
     let out = Recorder::default();
     let p = Player::new(
-        Arc::new(|uri: &str| Decoder::open(Box::new(File::open(fixture(uri)).map_err(|e| ampd::decode::Error::Read(e.into()))?), uri.rsplit_once('.').map(|(_, e)| e))),
+        Arc::new(|uri: &str, cancel: &Cancel| source::open(&fixture(""), uri, cancel)),
         Box::new(out.clone()),
     );
     p.edit(|q| q.insert(songs.iter().map(|s| s.to_string()).collect(), None)).unwrap();
@@ -368,7 +368,7 @@ fn a_storm_of_commands_leaves_a_working_player() {
 fn a_pause_does_not_move_the_time() {
     let (p, _) = player(&[]);
     let songs = p.save();
-    let p = Player::new(Arc::new(|uri: &str| Decoder::open(Box::new(File::open(fixture(uri)).unwrap()), Some("flac"))), Box::new(ampd::output::Null::default()));
+    let p = Player::new(Arc::new(|uri: &str, cancel: &Cancel| source::open(&fixture(""), uri, cancel)), Box::new(ampd::output::Null::default()));
     p.restore(ampd::player::Saved { songs: vec!["tone.flac".into()], ..songs });
     p.play(None).unwrap();
     wait("some sound", || p.status().elapsed_ms > 100);
@@ -382,4 +382,61 @@ fn a_pause_does_not_move_the_time() {
     assert!((after..after + 100).contains(&settled), "{after} {settled}");
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(p.status().elapsed_ms, settled);
+}
+
+/// A station in AAC, two seconds of it at once, then as slow as it plays,
+/// with another title after the first second.
+fn station() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || for stream in listener.incoming().flatten() {
+        std::thread::spawn(move || {
+            let mut s = stream;
+            let _ = s.read(&mut [0; 1000]);
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: audio/aac\r\nicy-name: Test FM\r\nicy-metaint: 4607\r\n\r\n");
+            let sound = std::fs::read(fixture("tone.aac")).unwrap();
+            assert_eq!(sound.len(), 4607);
+            for i in 0..100 {
+                let mut text = format!("StreamTitle='Song {}';", i / 2).into_bytes();
+                text.resize(32, 0);
+                if s.write_all(&[&sound[..], &[2], &text].concat()).is_err() { return; }
+                if i > 3 { std::thread::sleep(Duration::from_millis(500)); }
+            }
+        });
+    });
+    url
+}
+
+#[test]
+fn a_station_plays_with_its_name_and_changing_title() {
+    let (p, out) = player(&[&station(), "tone.flac"]);
+    out.allow(0);
+    p.play(None).unwrap();
+    out.allow(ALL);
+    wait("the title", || p.status().stream.is_some_and(|t| t.title.is_some()));
+    let s = p.status();
+    assert_eq!(s.stream.unwrap().name.as_deref(), Some("Test FM"));
+    assert_eq!(s.duration_ms, None);
+    assert_eq!(p.seek(None, 1000), Err(ampd::queue::Error::NotSeekable));
+    assert_eq!(p.status().state, State::Play);
+    wait("another title", || p.status().stream.is_some_and(|t| t.title.as_deref() == Some("Song 2")));
+    p.next().unwrap();
+    wait("the file", || p.status().state == State::Stop);
+    assert!(p.status().stream.is_none());
+}
+
+/// The next song must not wait until a dead server is given up.
+#[test]
+fn a_dead_station_can_be_left_at_once() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (p, out) = player(&[&format!("http://{}/", silent.local_addr().unwrap()), "tone.flac"]);
+    out.allow(ALL);
+    p.play(None).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    p.next().unwrap();
+    wait("the file to have played", || p.status().state == State::Stop);
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    assert_eq!(out.get(|h| h.samples.len()), SONG);
 }

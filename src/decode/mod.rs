@@ -228,7 +228,7 @@ impl Decoder {
                 // A file that was cut off ends where it ends.
                 Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
                 Err(SymphoniaError::ResetRequired) => {
-                    self.codec = Codec::new(&self.params)?;
+                    self.next_stream()?;
                     continue;
                 }
                 Err(e) => return Err(read(e)),
@@ -263,6 +263,18 @@ impl Decoder {
                 return Ok(Some(block));
             }
         }
+    }
+
+    /// An Ogg station starts a new stream with each song, and its clock anew.
+    fn next_stream(&mut self) -> Result<()> {
+        let track = self.reader.default_track(TrackType::Audio).ok_or(Error::Unsupported)?;
+        self.params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(Error::Unsupported)?.clone();
+        (self.track, self.time_base) = (track.id, track.time_base);
+        self.start = if self.params.codec == CODEC_ID_OPUS { track.delay.unwrap_or(0).into() } else { 0 };
+        self.from = (self.start > 0).then_some(self.start);
+        self.end = None;
+        self.codec = Codec::new(&self.params)?;
+        Ok(())
     }
 
     /// `ticks` of the track's clock in frames; 0 if negative.
