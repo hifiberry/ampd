@@ -2,3 +2,6 @@
 pub mod library;
 pub mod api;
 pub mod decode;
+pub mod queue;
+pub mod output;
+pub mod player;
