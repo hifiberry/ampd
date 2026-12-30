@@ -1,0 +1,23 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    # The player runs as a user of the group audio.
+    for dir in /var/lib/mpd /var/lib/mpd/music /var/lib/mpd/playlists /var/lib/ampd; do
+        [ -d "$dir" ] || mkdir -p "$dir"
+        chgrp audio "$dir"
+        chmod g+rwx "$dir"
+    done
+fi
+
+#DEBHELPER#
+
+# The user's session goes on with the old program otherwise. A stopped player
+# stays stopped.
+if [ "$1" = configure ] && [ -d /run/systemd/system ] && [ -f /etc/hifiberry.user ]; then
+    user=$(grep -vE '^[[:space:]]*(#|$)' /etc/hifiberry.user | head -1 | tr -d '[:space:]')
+    if [ -n "$user" ] && [ -d "/run/user/$(id -u "$user" 2>/dev/null || echo none)" ]; then
+        systemctl --user -M "$user@" daemon-reload || true
+        systemctl --user -M "$user@" try-restart ampd.service || true
+    fi
+fi

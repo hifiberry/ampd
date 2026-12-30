@@ -1,0 +1,13 @@
+[Unit]
+Description=HiFiBerry music player daemon (ampd)
+After=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/start-ampd
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+# What looks for MPD's unit finds this one.
+Alias=mpd.service

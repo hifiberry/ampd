@@ -1,0 +1,20 @@
+Source: hifiberry-ampd
+Section: sound
+Priority: optional
+Maintainer: HiFiBerry <support@hifiberry.com>
+Build-Depends: debhelper-compat (= 13), pkgconf, libasound2-dev
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: hifiberry-ampd
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: hifiberry-configurator, mpc
+Provides: mpd
+Conflicts: mpd, hifiberry-mpd
+Replaces: mpd, hifiberry-mpd
+Breaks: hifiberry-audiocontrol (<< 0.8.8)
+Description: Music player daemon that speaks the MPD protocol
+ Plays the music library and radio stations, controlled by audiocontrol and
+ by MPD clients. Takes the place of hifiberry-mpd and uses the same music
+ folder, playlists and mpd.conf.

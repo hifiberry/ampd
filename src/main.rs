@@ -11,13 +11,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage: ampd [--music-dir DIR] [--db FILE] [--api ADDRESS:PORT]
-            [--config FILE] [--port PORT] [--output alsa|null]
+            [--config FILE] [--port PORT] [--mixer DEVICE CONTROL]
+            [--output alsa|null]
 
   --music-dir  the music folder       (/var/lib/mpd/music)
   --db         the library database   (/var/lib/ampd/library.db)
   --api        the library interface  (127.0.0.1:6601); loopback addresses only
   --config     an mpd.conf to take settings from
   --port       the port for the MPD protocol, instead of the configured one
+  --mixer      the ALSA mixer control for the volume, instead of the configured one
   --output     null plays nothing, at the right speed";
 
 struct Args {
@@ -26,6 +28,7 @@ struct Args {
     api: SocketAddr,
     config: Option<PathBuf>,
     port: Option<u16>,
+    mixer: Option<(String, String)>,
     silent: bool,
 }
 
@@ -36,6 +39,7 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args, String> {
         api: SocketAddr::from(([127, 0, 0, 1], 6601)),
         config: None,
         port: None,
+        mixer: None,
         silent: false,
     };
     while let Some(name) = given.next() {
@@ -55,6 +59,7 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args, String> {
                 let text = value()?;
                 args.port = Some(text.parse().map_err(|_| format!("not a port: {text}"))?);
             }
+            "--mixer" => args.mixer = Some((value()?, value()?)),
             "--output" => match value()?.as_str() {
                 "alsa" => args.silent = false,
                 "null" => args.silent = true,
@@ -64,6 +69,19 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args, String> {
         }
     }
     Ok(args)
+}
+
+impl Args {
+    /// What is given on the command line wins over the file.
+    fn change(&self, settings: &mut Settings) {
+        if let Some(port) = self.port {
+            settings.listen.iter_mut().for_each(|a| a.set_port(port));
+        }
+        if let Some((device, control)) = &self.mixer {
+            settings.mixer_device = device.clone();
+            settings.mixer_control = Some(control.clone());
+        }
+    }
 }
 
 type Sound = (Box<dyn Output>, Option<Arc<dyn Mixer>>);
@@ -95,9 +113,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         None => Settings::default(),
     };
-    if let Some(port) = args.port {
-        settings.listen.iter_mut().for_each(|a| a.set_port(port));
-    }
+    args.change(&mut settings);
     let music_dir = args.music_dir.or(settings.music_dir.clone()).unwrap_or_else(|| "/var/lib/mpd/music".into());
     if let Some(dir) = args.db.parent() {
         std::fs::create_dir_all(dir)?;
@@ -177,5 +193,18 @@ mod tests {
         assert!(parse(&["--api", "[::1]:7000"]).is_ok());
         assert!(parse(&["--db"]).is_err());
         assert!(parse(&["--dbb", "x"]).is_err());
+    }
+
+    /// The start script finds the sound card; mpd.conf may name an old one.
+    #[test]
+    fn the_mixer_can_be_given_and_wins_over_the_file() {
+        let given = |list: &[&str]| {
+            let mut settings = config::parse("audio_output {\ntype \"alsa\"\nmixer_type \"none\"\n}").unwrap();
+            args(list.iter().map(|s| s.to_string())).unwrap().change(&mut settings);
+            (settings.mixer_device, settings.mixer_control)
+        };
+        assert_eq!(given(&[]).1, None);
+        assert_eq!(given(&["--mixer", "hw:1", "Digital"]), ("hw:1".into(), Some("Digital".into())));
+        assert!(args(["--mixer", "hw:1"].iter().map(|s| s.to_string())).is_err());
     }
 }
