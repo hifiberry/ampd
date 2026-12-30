@@ -7,8 +7,8 @@ use rusqlite::{types::Value, Connection, Row};
 const ALBUM: &str = "SELECT id, name, artists, artist_raw, date, genres, folder, tracks, duration_ms FROM album";
 const ARTIST: &str = "SELECT a.id, a.name, coalesce(i.is_multi, 0), i.meta, i.name IS NOT NULL,
   (SELECT count(*) FROM album_artist WHERE artist_id = a.id) FROM artist a LEFT JOIN artist_info i ON i.name = a.name";
-const TRACK: &str = "SELECT id, path, title, artist, album, album_id, album_artist, track, disc, date, genre,
-  duration_ms, sample_rate, bits, channels, playable FROM song";
+pub(super) const TRACK: &str = "SELECT id, path, title, artist, album, album_id, album_artist, track, disc, date, genre,
+  duration_ms, sample_rate, bits, channels, playable, mtime / 1000000000 FROM song";
 
 /// A statement put together from the filters that are set.
 struct Sql {
@@ -94,7 +94,7 @@ fn artist(r: &Row) -> rusqlite::Result<Artist> {
     })
 }
 
-fn track(r: &Row) -> rusqlite::Result<Track> {
+pub(super) fn track(r: &Row) -> rusqlite::Result<Track> {
     Ok(Track {
         id: Id(r.get(0)?),
         path: r.get(1)?,
@@ -112,6 +112,7 @@ fn track(r: &Row) -> rusqlite::Result<Track> {
         bits: r.get(13)?,
         channels: r.get(14)?,
         playable: r.get(15)?,
+        modified: r.get(16)?,
     })
 }
 

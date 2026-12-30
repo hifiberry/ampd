@@ -108,6 +108,7 @@ struct Inner {
     /// Songs in a row that gave no sound.
     failures: usize,
     closing: bool,
+    played_ms: u64,
 }
 
 struct Shared {
@@ -256,6 +257,7 @@ impl Player {
                 discard: false,
                 failures: 0,
                 closing: false,
+                played_ms: 0,
             }),
             wake: Condvar::new(),
             changes: broadcast::channel(256).0,
@@ -386,6 +388,11 @@ impl Player {
             }
             Ok(())
         })
+    }
+
+    /// How long sound was played since the start.
+    pub fn played_ms(&self) -> u64 {
+        self.shared.lock().played_ms
     }
 
     pub fn clear_error(&self) {
@@ -570,8 +577,8 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                 if opened.is_some() && pause != paused {
                     break (Todo::Pause(pause), epoch, None);
                 }
-                if inner.state == State::Play {
-                    if let Some(piece) = inner.pieces.pop_front() {
+                if inner.state == State::Play
+                    && let Some(piece) = inner.pieces.pop_front() {
                         let turned = match &piece {
                             Piece::Sound { play, id, .. } | Piece::Failed { play, id } if *play != inner.heard.play => {
                                 let version = inner.queue.version();
@@ -584,7 +591,6 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                         shared.wake.notify_all();
                         break (Todo::Play(piece), epoch, turned);
                     }
-                }
                 inner = shared.wait(inner);
             }
         };
@@ -650,6 +656,9 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                     output.write(&samples)
                 })();
                 let mut inner = shared.lock();
+                if result.is_ok() {
+                    inner.played_ms += samples.len() as u64 * 1000 / u64::from((format.rate * format.channels).max(1));
+                }
                 if inner.epoch != epoch {
                     continue;
                 }

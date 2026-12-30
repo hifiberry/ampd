@@ -5,3 +5,6 @@ pub mod decode;
 pub mod queue;
 pub mod output;
 pub mod player;
+pub mod protocol;
+pub mod server;
+pub mod config;

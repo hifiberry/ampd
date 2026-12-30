@@ -276,11 +276,10 @@ impl Queue {
         if self.order.len() > self.items.len() && self.order.get(1).copied() == next {
             self.order.remove(0);
         }
-        if self.modes.consume != Mode::Off {
-            if let Some(at) = done.filter(|d| Some(*d) != next).and_then(|d| self.position(d).ok()) {
+        if self.modes.consume != Mode::Off
+            && let Some(at) = done.filter(|d| Some(*d) != next).and_then(|d| self.position(d).ok()) {
                 let _ = self.remove(at..at + 1);
             }
-        }
         let before = self.modes;
         for mode in [&mut self.modes.single, &mut self.modes.consume] {
             if *mode == Mode::Oneshot {

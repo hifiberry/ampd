@@ -27,3 +27,12 @@ pub trait Output: Send {
     fn drain(&mut self);
     fn close(&mut self);
 }
+
+/// The volume of the whole system. ampd has none of its own.
+pub trait Mixer: Send + Sync {
+    /// In percent; None while the control cannot be read.
+    fn volume(&self) -> Option<u8>;
+    fn set_volume(&self, percent: u8) -> Result<()>;
+    /// Call `f` whenever anyone changed the volume.
+    fn on_change(&self, f: Box<dyn Fn() + Send>);
+}
