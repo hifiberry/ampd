@@ -1,6 +1,7 @@
 //! Reading the tags of one file.
 
 use lofty::config::{ParseOptions, ParsingMode};
+use lofty::error::FileParseError;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
@@ -55,25 +56,38 @@ fn number(tag: &Tag, key: ItemKey) -> Option<u32> {
     first(tag, key)?.split('/').next()?.trim().parse().ok()
 }
 
+/// The disk or the network failed, not the file. Damaged files also end too
+/// early or hold nonsense, and no later attempt changes that.
+fn may_pass(e: &FileParseError) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput, UnexpectedEof};
+    std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| !matches!(e.kind(), InvalidData | InvalidInput | UnexpectedEof))
+}
+
 /// What can be read of a file. A file that cannot be parsed has no tags; it is
-/// still a file in the library.
-pub fn read(path: &Path) -> Tags {
+/// still a file in the library. None if it is worth trying again.
+pub fn read(path: &Path) -> Option<Tags> {
     // The parsers see whatever is on a user's disk. A panic in one of them
     // must cost one file, not the scan.
     match std::panic::catch_unwind(|| parse(path)) {
-        Ok(Ok(tags)) => tags,
+        Ok(Ok(tags)) => Some(tags),
+        Ok(Err(e)) if may_pass(&e) => {
+            log::warn!("{}: cannot be read now: {e}", path.display());
+            None
+        }
         Ok(Err(e)) => {
             log::warn!("{}: cannot read tags: {e}", path.display());
-            Tags::default()
+            Some(Tags::default())
         }
         Err(_) => {
             log::error!("{}: the tag parser failed", path.display());
-            Tags::default()
+            Some(Tags::default())
         }
     }
 }
 
-fn parse(path: &Path) -> Result<Tags, Box<dyn std::error::Error>> {
+fn parse(path: &Path) -> Result<Tags, FileParseError> {
     let mut options = ParseOptions::new();
     options.read_cover_art(false).parsing_mode(ParsingMode::Relaxed);
     let file = Probe::open(path)?.options(options).guess_file_type()?.read()?;

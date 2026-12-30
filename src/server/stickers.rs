@@ -1,6 +1,7 @@
 //! Stickers: small notes clients keep about songs, such as ratings. They
 //! cannot be found again by a scan, so they have a database of their own.
 
+use crate::library::{is_damage, put_aside};
 use crate::protocol::{number, Ack, Code, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -17,6 +18,16 @@ impl From<rusqlite::Error> for Ack {
 
 impl Stickers {
     pub fn open(path: &Path) -> rusqlite::Result<Stickers> {
+        match Stickers::try_open(path) {
+            Err(e) if is_damage(&e) => {
+                put_aside(path);
+                Stickers::try_open(path)
+            }
+            result => result,
+        }
+    }
+
+    fn try_open(path: &Path) -> rusqlite::Result<Stickers> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS sticker(uri TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL,

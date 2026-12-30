@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Raise it when the tables change. An older database is rebuilt by a scan.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Tables that end in `_info` and `_split` hold what clients sent. They are
 /// keyed by name or by stable id and never touched by a scan.
@@ -33,36 +33,58 @@ CREATE INDEX artist_sort ON artist(sort, name);
 CREATE TABLE album_artist(album_id INTEGER NOT NULL, artist_id INTEGER NOT NULL,
   PRIMARY KEY(album_id, artist_id)) WITHOUT ROWID;
 CREATE INDEX album_artist_artist ON album_artist(artist_id);
+CREATE TABLE mount(path TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE artist_info(name TEXT PRIMARY KEY, is_multi INTEGER NOT NULL, meta TEXT) WITHOUT ROWID;
 CREATE TABLE artist_split(name TEXT PRIMARY KEY, parts TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE album_info(album_id INTEGER PRIMARY KEY, genres TEXT NOT NULL);
 ";
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
     p.push(suffix);
     p.into()
+}
+
+pub fn is_damage(e: &rusqlite::Error) -> bool {
+    matches!(e.sqlite_error_code(), Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt))
+}
+
+/// Keep a damaged database for whoever wants to look, out of the way.
+pub fn put_aside(path: &Path) {
+    let aside = with_suffix(path, ".broken");
+    log::error!("{} is damaged; moved to {}", path.display(), aside.display());
+    let _ = std::fs::rename(path, aside);
+    drop_log(path);
+}
+
+fn drop_log(path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(with_suffix(path, suffix));
+    }
+}
+
+/// Damage in later pages shows when a scan reads them. The database is in use
+/// then, so the next start deals with it.
+pub fn mark_damaged(path: &Path) {
+    let _ = std::fs::write(with_suffix(path, ".damaged"), "");
 }
 
 /// Open the database for writing. One that is damaged is put aside and one of
 /// another version is dropped: everything but the looked-up details comes back
 /// with the next scan, and those are sent again for a new generation.
 pub fn open_or_rebuild(path: &Path) -> rusqlite::Result<Connection> {
+    if std::fs::remove_file(with_suffix(path, ".damaged")).is_ok() {
+        put_aside(path);
+    }
     match open_writer(path) {
         Ok(Some(conn)) => return Ok(conn),
         Ok(None) => {
             log::warn!("{} is from another version and will be rebuilt", path.display());
             let _ = std::fs::remove_file(path);
+            drop_log(path);
         }
-        Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)) => {
-            let aside = with_suffix(path, ".broken");
-            log::error!("{} is damaged ({e}); moved to {}", path.display(), aside.display());
-            let _ = std::fs::rename(path, aside);
-        }
+        Err(e) if is_damage(&e) => put_aside(path),
         Err(e) => return Err(e),
-    }
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(with_suffix(path, suffix));
     }
     open_writer(path)?.ok_or(rusqlite::Error::InvalidQuery)
 }

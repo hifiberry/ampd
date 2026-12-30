@@ -44,6 +44,8 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Of all addresses together.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_LENGTH: usize = 100_000;
 
 #[derive(Debug, Default)]
@@ -97,6 +99,10 @@ impl Queue {
         let at = at.unwrap_or(self.items.len());
         self.check(&(at..at))?;
         if self.items.len() + uris.len() > MAX_LENGTH {
+            return Err(Error::Full);
+        }
+        // Paths are short. Whoever sends long addresses could fill the memory.
+        if uris.iter().any(|u| u.len() > 500) && self.items.iter().map(|i| &i.uri).chain(&uris).map(String::len).sum::<usize>() > MAX_BYTES {
             return Err(Error::Full);
         }
         let first = self.last_id + 1;

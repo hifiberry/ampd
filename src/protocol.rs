@@ -108,6 +108,9 @@ pub fn range(s: &str) -> Result<Range<usize>> {
     }
 }
 
+/// Regular expressions in one filter.
+const MAX_PATTERNS: usize = 8;
+
 /// What to look for: an expression, or the older pairs of a tag and a value.
 /// `fold` for commands that ignore case, whose pairs also match a part.
 pub fn filter(args: &[String], fold: bool) -> Result<Filter> {
@@ -132,7 +135,11 @@ pub fn filter(args: &[String], fold: bool) -> Result<Filter> {
             }
         });
     }
-    Ok(Filter::And(all))
+    let filter = Filter::And(all);
+    if filter.patterns() > MAX_PATTERNS {
+        return Err(Ack::argument("Too many regular expressions"));
+    }
+    Ok(filter)
 }
 
 /// None stands for any tag.
@@ -244,7 +251,7 @@ impl<'a> Parser<'a> {
             (kind, not, fold)
         };
         let value = self.value()?;
-        if kind == Match::Regex && regex::Regex::new(&value).is_err() {
+        if kind == Match::Regex && crate::library::pattern(&value).is_err() {
             return Err(Ack::argument(format!("Bad regular expression: {value}")));
         }
         let found = Filter::Tag { tag, kind, value, fold };

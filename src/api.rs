@@ -80,16 +80,26 @@ impl From<Error> for Failure {
 /// The listener is on the loopback address, but a browser on this device can
 /// be led here by a host name that resolves to it.
 async fn local_only(req: Request, next: Next) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    let name = match host.rsplit_once(':') {
-        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => host,
-    };
-    if matches!(name, "localhost" | "127.0.0.1" | "[::1]") {
+    if is_local(req.headers()) {
         next.run(req).await
     } else {
         (StatusCode::FORBIDDEN, Json(json!({ "error": "not addressed to this device" }))).into_response()
     }
+}
+
+fn is_local(headers: &header::HeaderMap) -> bool {
+    let local = |host: &str| {
+        let name = match host.rsplit_once(':') {
+            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+            _ => host,
+        };
+        matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+    };
+    let text = |name| headers.get(name).map(|h| h.to_str().unwrap_or(""));
+    // A page from elsewhere can also ask for this address directly; the
+    // browser then says where the page is from.
+    let origin = text(header::ORIGIN).is_none_or(|o| o.split_once("://").is_some_and(|(_, host)| local(host)));
+    origin && local(text(header::HOST).unwrap_or(""))
 }
 
 /// Run a query off the threads that serve the network.

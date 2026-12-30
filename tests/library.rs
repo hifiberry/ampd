@@ -396,3 +396,76 @@ fn a_scan_that_cannot_write_ends_with_the_error() {
     assert!(result.unwrap_err().contains("disk full"));
     assert!(!lib.is_scanning());
 }
+
+/// A share that stalls must not cost the tags for good.
+#[test]
+fn a_file_that_could_not_be_read_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = Music::new();
+    let files = [m.track("a/1.flac", "Gold", "ABBA", "One", 1), m.track("a/2.flac", "Gold", "ABBA", "Two", 2)];
+    let mode = |f: &std::path::Path, mode| std::fs::set_permissions(f, std::fs::Permissions::from_mode(mode)).unwrap();
+    mode(&files[0], 0);
+    let lib = m.scanned();
+    let title = |path: &str| lib.song(path).unwrap().unwrap().title;
+    assert_eq!((title("a/1.flac"), title("a/2.flac").as_deref()), (None, Some("Two")), "listed all the same");
+    mode(&files[0], 0o644);
+    lib.scan().unwrap();
+    assert_eq!(title("a/1.flac").as_deref(), Some("One"));
+
+    // A song we know keeps what we know.
+    m.track("a/2.flac", "Gold", "ABBA", "Changed title", 2);
+    mode(&files[1], 0);
+    lib.scan().unwrap();
+    assert_eq!(title("a/2.flac").as_deref(), Some("Two"));
+    mode(&files[1], 0o644);
+    lib.scan().unwrap();
+    assert_eq!(title("a/2.flac").as_deref(), Some("Changed title"));
+}
+
+#[test]
+fn a_share_that_goes_away_during_a_scan_keeps_its_songs() {
+    let m = Music::new();
+    let share = m.tmp.path().join("share");
+    for i in 0..1500 {
+        let dir = share.join(format!("artist{i:04}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(fixture("tone.flac"), dir.join("1.flac")).unwrap();
+    }
+    std::os::unix::fs::symlink(&share, m.dir().join("nas")).unwrap();
+    let lib = m.scanned();
+    let away = m.tmp.path().join("away");
+    for wait in [500, 1500, 3000, 5000, 8000, 12000] {
+        std::thread::scope(|s| {
+            let scan = s.spawn(|| lib.scan().unwrap());
+            std::thread::sleep(std::time::Duration::from_micros(wait));
+            std::fs::rename(&share, &away).unwrap();
+            std::fs::create_dir(&share).unwrap();
+            scan.join().unwrap()
+        });
+        assert_eq!(lib.status().unwrap().tracks, 1500, "gone after {wait} us");
+        std::fs::remove_dir(&share).unwrap();
+        std::fs::rename(&away, &share).unwrap();
+    }
+    std::fs::remove_dir_all(share.join("artist0007")).unwrap();
+    assert_eq!(lib.scan().unwrap().removed, 1, "what is deleted goes");
+}
+
+/// Damage in later pages shows only when they are read.
+#[test]
+fn a_database_damaged_inside_is_rebuilt_at_the_next_start() {
+    let m = Music::new();
+    (0..60).for_each(|i| drop(m.track(&format!("a{i}/1.flac"), &format!("Album {i}"), "ABBA", "One", 1)));
+    drop(m.scanned());
+    let db = m.tmp.path().join("library.db");
+    rusqlite::Connection::open(&db).unwrap().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    let mut bytes = std::fs::read(&db).unwrap();
+    bytes[8192..].fill(0xAA);
+    std::fs::write(&db, bytes).unwrap();
+    let lib = m.open();
+    assert!(lib.scan().is_err());
+    assert!(lib.is_damaged());
+    drop(lib);
+    let lib = m.scanned();
+    assert!(!lib.is_damaged());
+    assert_eq!(lib.status().unwrap().tracks, 60);
+}

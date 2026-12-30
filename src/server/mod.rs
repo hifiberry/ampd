@@ -4,25 +4,33 @@ mod commands;
 mod playlists;
 mod stickers;
 
-use crate::library::{Event, Library};
+use crate::library::{Event, Image, Library};
 use crate::output::Mixer;
 use crate::player::{Change, Player};
 use crate::protocol::{words, Ack, Code};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, Notify, Semaphore};
+use tokio::time::timeout;
+use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
+use tokio::sync::{broadcast, mpsc, Notify};
 
 /// The version of the protocol, not of ampd.
 const GREETING: &[u8] = b"OK MPD 0.24.0\n";
 const MAX_CLIENTS: usize = 100;
+/// Some places are kept for this device, whose user interface needs them.
+const MAX_REMOTE: usize = 80;
+const MAX_PER_ADDRESS: usize = 25;
 /// Of one line or one command list.
 const MAX_INPUT: usize = 2 * 1024 * 1024;
-/// A client that takes nothing for this long is gone.
-const PATIENCE: Duration = Duration::from_secs(60);
+/// A list may be longer, as each command also counts what it takes to keep it.
+const MAX_LIST: usize = 4 * 1024 * 1024;
+const PER_COMMAND: usize = 48;
 
 /// What a client may do, as bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +55,14 @@ impl Permissions {
 pub struct Access {
     pub passwords: Vec<(String, Permissions)>,
     pub default: Permissions,
+    /// A client that says or takes nothing for this long is gone, unless it
+    /// waits in `idle`.
+    pub patience: Duration,
 }
 
 impl Default for Access {
     fn default() -> Access {
-        Access { passwords: Vec::new(), default: Permissions::ALL }
+        Access { passwords: Vec::new(), default: Permissions::ALL, patience: Duration::from_secs(60) }
     }
 }
 
@@ -89,7 +100,8 @@ pub struct Server {
     playlists: playlists::Playlists,
     stickers: stickers::Stickers,
     changes: broadcast::Sender<Subsystems>,
-    clients: Arc<Semaphore>,
+    clients: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    forwarding: AtomicBool,
     kill: Notify,
     started: Instant,
     updates: std::sync::atomic::AtomicU32,
@@ -112,7 +124,8 @@ impl Server {
             playlists,
             stickers: stickers::Stickers::open(stickers)?,
             changes,
-            clients: Arc::new(Semaphore::new(MAX_CLIENTS)),
+            clients: Arc::default(),
+            forwarding: AtomicBool::new(false),
             kill: Notify::new(),
             started: Instant::now(),
             updates: 0.into(),
@@ -121,8 +134,11 @@ impl Server {
 
     /// Serve clients until one of them sends `kill`.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
-        let forward = tokio::spawn(self.clone().forward());
-        let result = loop {
+        // Once, however many addresses are served.
+        if !self.forwarding.swap(true, Ordering::SeqCst) {
+            tokio::spawn(self.clone().forward());
+        }
+        loop {
             let accepted = tokio::select! {
                 accepted = listener.accept() => accepted,
                 _ = self.kill.notified() => break Ok(()),
@@ -136,22 +152,24 @@ impl Server {
                     continue;
                 }
             };
-            let Ok(permit) = self.clients.clone().try_acquire_owned() else {
-                log::warn!("{MAX_CLIENTS} clients are connected; one more was turned away");
+            let ip = peer.ip().to_canonical();
+            let Some(place) = Place::take(&self.clients, ip) else {
+                log::warn!("too many clients are connected; one more was turned away");
                 continue;
             };
             let _ = stream.set_nodelay(true);
+            // Tells of phones that left while they wait in `idle`.
+            let probe = TcpKeepalive::new().with_time(Duration::from_secs(120)).with_interval(Duration::from_secs(30)).with_retries(4);
+            let _ = SockRef::from(&stream).set_tcp_keepalive(&probe);
             let server = self.clone();
             tokio::spawn(async move {
                 let (read, write) = stream.into_split();
-                if let Err(e) = server.client(BufReader::new(read), write, peer.ip().is_loopback()).await {
+                if let Err(e) = server.client(BufReader::new(read), write, ip.is_loopback()).await {
                     log::debug!("client {peer}: {e}");
                 }
-                drop(permit);
+                drop(place);
             });
-        };
-        forward.abort();
-        result
+        }
     }
 
     /// Turn what the parts announce into names clients know.
@@ -206,13 +224,23 @@ impl Server {
     ) -> std::io::Result<()> {
         let mut changes = self.changes.subscribe();
         let mut pending: Subsystems = 0;
-        let mut client = Client { permissions: self.access.default, local, binary_limit: 8192, tags: Tags::default(), close: false };
-        output.write_all(GREETING).await?;
+        let mut client = Client {
+            permissions: self.access.default, local, binary_limit: 8192, tags: Tags::default(), close: false, cover: None,
+        };
+        let patience = self.access.patience;
+        write(&mut output, GREETING, patience).await?;
         let mut line = Vec::new();
         let mut list: Option<List> = None;
         loop {
             line.clear();
-            if !read_line(&mut input, &mut line).await? {
+            match timeout(patience, read_line(&mut input, &mut line)).await {
+                Ok(Ok(true)) => {}
+                _ => return Ok(()),
+            }
+            // No command starts like this, but every request of a browser
+            // does. What follows it is up to whoever wrote the page.
+            if line.first().is_some_and(u8::is_ascii_uppercase) {
+                log::warn!("a web browser was turned away");
                 return Ok(());
             }
             let text = String::from_utf8_lossy(&line).into_owned();
@@ -220,8 +248,8 @@ impl Server {
 
             if let Some(open) = &mut list {
                 if word != "command_list_end" {
-                    open.size += text.len();
-                    if open.size > MAX_INPUT {
+                    open.size += text.len() + PER_COMMAND;
+                    if open.size > MAX_LIST {
                         return Ok(());
                     }
                     open.commands.push(text);
@@ -234,7 +262,7 @@ impl Server {
                 let wanted = match idle_mask(&text) {
                     Ok(wanted) => wanted,
                     Err(ack) => {
-                        output.write_all(ack.line(0, "idle").as_bytes()).await?;
+                        write(&mut output, ack.line(0, "idle").as_bytes(), patience).await?;
                         continue;
                     }
                 };
@@ -251,7 +279,7 @@ impl Server {
                             let _ = at;
                             reply += &format!("changed: {name}\n");
                         }
-                        output.write_all((reply + "OK\n").as_bytes()).await?;
+                        write(&mut output, (reply + "OK\n").as_bytes(), patience).await?;
                         break;
                     }
                     tokio::select! {
@@ -265,7 +293,7 @@ impl Server {
                             if !more? || line.trim_ascii() != b"noidle" {
                                 return Ok(());
                             }
-                            output.write_all(b"OK\n").await?;
+                            write(&mut output, b"OK\n", patience).await?;
                             break;
                         }
                     }
@@ -275,7 +303,7 @@ impl Server {
                 // It crossed with our answer to idle, which was the reply.
                 continue;
             } else if word.is_empty() {
-                output.write_all(Ack::new(Code::Unknown, "No command given").line(0, "").as_bytes()).await?;
+                write(&mut output, Ack::new(Code::Unknown, "No command given").line(0, "").as_bytes(), patience).await?;
                 continue;
             }
 
@@ -295,7 +323,7 @@ impl Server {
             });
             while let Some(chunk) = rx.recv().await {
                 // Returning drops the channel, and with it ends the command.
-                tokio::time::timeout(PATIENCE, output.write_all(&chunk)).await??;
+                write(&mut output, &chunk, patience).await?;
             }
             client = work.await.map_err(std::io::Error::other)?;
             if client.close {
@@ -325,6 +353,51 @@ impl Server {
     }
 }
 
+/// A place among the clients, given back when dropped.
+struct Place(Arc<Mutex<HashMap<IpAddr, usize>>>, IpAddr);
+
+impl Place {
+    fn take(places: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Place> {
+        let mut taken = places.lock().unwrap_or_else(|e| e.into_inner());
+        let remote: usize = taken.iter().filter(|(ip, _)| !ip.is_loopback()).map(|(_, n)| n).sum();
+        let own = taken.get(&ip).copied().unwrap_or(0);
+        if taken.values().sum::<usize>() >= MAX_CLIENTS || (!ip.is_loopback() && (remote >= MAX_REMOTE || own >= MAX_PER_ADDRESS)) {
+            return None;
+        }
+        taken.insert(ip, own + 1);
+        Some(Place(places.clone(), ip))
+    }
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut taken = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = taken.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                taken.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Listen on an address. `both`: IPv4 has a listener of its own, which an
+/// IPv6 one for all addresses would get in the way of.
+pub fn listen(address: SocketAddr, both: bool) -> std::io::Result<TcpListener> {
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
+    socket.set_reuse_address(true)?;
+    if address.is_ipv6() {
+        socket.set_only_v6(both)?;
+    }
+    socket.bind(&address.into())?;
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
+async fn write(output: &mut (impl AsyncWrite + Unpin), data: &[u8], patience: Duration) -> std::io::Result<()> {
+    timeout(patience, output.write_all(data)).await?
+}
+
 struct List {
     commands: Vec<String>,
     /// Confirm each command.
@@ -349,6 +422,8 @@ struct Client {
     binary_limit: usize,
     tags: Tags,
     close: bool,
+    /// A picture that is being fetched, and the command that asks for it.
+    cover: Option<(String, Image)>,
 }
 
 /// Collects a reply and passes it on in pieces.
@@ -420,5 +495,23 @@ fn drain(changes: &mut broadcast::Receiver<Subsystems>) -> Option<Subsystems> {
         Ok(change) => Some(change),
         Err(broadcast::error::TryRecvError::Lagged(_)) => Some(Subsystems::MAX),
         Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_can_take_every_place() {
+        let places = Arc::default();
+        let take = |ip: &str, n: usize| (0..n).map_while(|_| Place::take(&places, ip.parse().unwrap())).collect::<Vec<_>>();
+        let one = take("192.0.2.1", 100);
+        assert_eq!(one.len(), 25);
+        let others: Vec<_> = (2..9).flat_map(|i| take(&format!("192.0.2.{i}"), 100)).collect();
+        assert_eq!(one.len() + others.len(), 80);
+        assert_eq!(take("127.0.0.1", 100).len(), 20);
+        drop(one);
+        assert_eq!(take("192.0.2.1", 100).len(), 25);
     }
 }
