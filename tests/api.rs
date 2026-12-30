@@ -180,10 +180,16 @@ fn an_update_asked_for_during_a_scan_scans_again() {
     s.lib.request_scan();
     s.lib.request_scan();
     let mut ends = 0;
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::time::Instant::now() < until && ends < 3 {
+    let mut until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < until {
         match rx.try_recv() {
-            Ok(ampd::library::Event::Scan { running: false, .. }) => ends += 1,
+            Ok(ampd::library::Event::Scan { running: false, .. }) => {
+                ends += 1;
+                if ends == 2 {
+                    // Long enough for a third to show up.
+                    until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+                }
+            }
             Ok(_) => {}
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
         }

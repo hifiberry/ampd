@@ -11,3 +11,6 @@ ffmpeg -v error -y $src $tags -c:a alac tone.m4a
 ffmpeg -v error -y $src $tags -c:a libvorbis tone.ogg
 ffmpeg -v error -y $src $tags -c:a libopus tone.opus
 ffmpeg -v error -y $src -i cover.jpg -map 0 -map 1 $tags -c:a libmp3lame -c:v copy -disposition:v attached_pic tone.mp3
+ffmpeg -v error -y $src $tags -c:a aac -b:a 128k tone-aac.m4a
+ffmpeg -v error -y $src $tags -c:a pcm_s24le tone.wav
+ffmpeg -v error -y $src $tags -c:a pcm_s16be tone.aiff

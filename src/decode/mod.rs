@@ -1,0 +1,289 @@
+//! From bytes to samples.
+//!
+//! Symphonia takes the containers apart and decodes most formats. AAC goes to
+//! rusty_aac, because Symphonia leaves out the high half of HE-AAC, and Opus to
+//! ruopus. Samples are 32 bit and fill the range from the top, so whole-number
+//! formats pass through unchanged.
+
+mod mp4;
+
+use rusty_aac::AacDecoder;
+use ruopus::OpusDecoder;
+use std::error::Error as StdError;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_OPUS};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
+use symphonia::core::units::{Time, TimeBase};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("not a format ampd can play")]
+    Unsupported,
+    #[error("cannot read the music: {0}")]
+    Read(Box<dyn StdError + Send + Sync>),
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn read(e: impl Into<Box<dyn StdError + Send + Sync>>) -> Error {
+    Error::Read(e.into())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Format {
+    pub rate: u32,
+    pub channels: u32,
+    /// Of the source; samples are always handed out with 32.
+    pub bits: u32,
+}
+
+/// Interleaved samples.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub format: Format,
+    pub samples: Vec<i32>,
+}
+
+enum Codec {
+    Symphonia(Box<dyn AudioDecoder>),
+    Aac(Box<AacDecoder>),
+    Opus(Box<OpusDecoder>, u32),
+}
+
+/// Damaged packets in a row after which a song is given up.
+const MAX_BAD_PACKETS: u32 = 50;
+
+/// A lossy decoder starting in the middle needs a moment to be right, so a
+/// seek goes this much further back and leaves the start out.
+const PREROLL_MS: u64 = 120;
+
+pub struct Decoder {
+    reader: Box<dyn FormatReader>,
+    codec: Codec,
+    params: AudioCodecParameters,
+    track: u32,
+    time_base: Option<TimeBase>,
+    format: Format,
+    duration_ms: Option<u64>,
+    /// Decoded for the format, or ahead of a seek; handed out first.
+    pending: Option<Block>,
+    /// The time stamp of the first frame that is music, not padding.
+    start: i64,
+    /// Leave out what is before this time stamp, at the start and after a seek.
+    from: Option<i64>,
+    /// Leave out what is after this one.
+    end: Option<i64>,
+    bad: u32,
+}
+
+fn to_i32(samples: &[f32]) -> Vec<i32> {
+    // `as` limits what is out of range.
+    samples.iter().map(|s| (f64::from(*s) * 2_147_483_648.0) as i32).collect()
+}
+
+impl Codec {
+    fn new(p: &AudioCodecParameters) -> Result<Codec> {
+        let channels = p.channels.as_ref().map_or(2, |c| c.count());
+        match p.codec {
+            CODEC_ID_AAC => {
+                let config = match &p.extra_data {
+                    Some(data) if data.len() >= 2 => data.to_vec(),
+                    // A bare stream has no configuration: AAC-LC, and the
+                    // decoder finds out about HE-AAC by itself.
+                    _ => {
+                        let rate = p.sample_rate.and_then(rusty_aac::sf_index_for_rate).ok_or(Error::Unsupported)?;
+                        vec![(2 << 3) | (rate >> 1), (rate << 7) | ((channels as u8) << 3)]
+                    }
+                };
+                Ok(Codec::Aac(Box::new(AacDecoder::with_config_bytes(&config).map_err(|e| read(e.to_string()))?)))
+            }
+            CODEC_ID_OPUS => {
+                let decoder = OpusDecoder::try_with_rate(48_000, channels).map_err(|_| Error::Unsupported)?;
+                Ok(Codec::Opus(Box::new(decoder), channels as u32))
+            }
+            _ => symphonia::default::get_codecs()
+                .make_audio_decoder(p, &AudioDecoderOptions::default())
+                .map(Codec::Symphonia)
+                .map_err(|_| Error::Unsupported),
+        }
+    }
+
+    /// None for a packet that is damaged. Frames the encoder added are cut.
+    fn decode(&mut self, packet: &Packet, bits: u32) -> Result<Option<Block>> {
+        let (rate, channels, mut samples) = match self {
+            Codec::Symphonia(decoder) => match decoder.decode(packet) {
+                Ok(buffer) => {
+                    let mut samples = Vec::new();
+                    buffer.copy_to_vec_interleaved(&mut samples);
+                    let spec = buffer.spec();
+                    let format = Format { rate: spec.rate(), channels: spec.channels().count() as u32, bits };
+                    // Symphonia has cut it already.
+                    return Ok(Some(Block { format, samples }));
+                }
+                Err(SymphoniaError::DecodeError(e)) => {
+                    log::debug!("damaged packet: {e}");
+                    return Ok(None);
+                }
+                Err(e) => return Err(read(e)),
+            },
+            Codec::Aac(decoder) => match decoder.decode(&packet.data, None) {
+                Ok(audio) => (audio.sample_rate, u32::from(audio.channels), to_i32(&audio.samples)),
+                Err(e) => {
+                    log::debug!("damaged packet: {e}");
+                    return Ok(None);
+                }
+            },
+            Codec::Opus(decoder, channels) => match decoder.decode_packet(&packet.data) {
+                Ok(samples) => (48_000, *channels, to_i32(&samples)),
+                Err(e) => {
+                    log::debug!("damaged packet: {e:?}");
+                    return Ok(None);
+                }
+            },
+        };
+        let width = channels.max(1) as usize;
+        let end = samples.len().saturating_sub(packet.trim_end.get() as usize * width);
+        samples.truncate(end);
+        samples.drain(..(packet.trim_start.get() as usize * width).min(end));
+        Ok(Some(Block { format: Format { rate, channels, bits }, samples }))
+    }
+}
+
+impl Decoder {
+    /// `extension` helps to tell the format; the content decides.
+    pub fn open(mut source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Decoder> {
+        let mut hint = Hint::new();
+        if let Some(e) = extension {
+            hint.with_extension(e);
+        }
+        let is_mp4 = extension.is_some_and(|e| ["m4a", "m4b", "mp4"].iter().any(|m| m.eq_ignore_ascii_case(e)));
+        let mp4 = if is_mp4 && source.is_seekable() { mp4::music(&mut source).map_err(read)? } else { None };
+        let stream = MediaSourceStream::new(source, Default::default());
+        let reader = symphonia::default::get_probe()
+            .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
+            .map_err(|e| match e {
+                SymphoniaError::Unsupported(_) => Error::Unsupported,
+                e => read(e),
+            })?;
+        let track = reader.default_track(TrackType::Audio).ok_or(Error::Unsupported)?;
+        let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or(Error::Unsupported)?.clone();
+        let length = match mp4 {
+            Some(mp4::Music { start, end: Some(end) }) => u64::try_from(end - start).ok(),
+            _ => track.duration.map(|d| d.get()),
+        };
+        let duration_ms = track.time_base.zip(length)
+            .map(|(base, d)| u128::from(d) * 1000 * u128::from(base.numer.get()) / u128::from(base.denom.get()))
+            .map(|ms| ms as u64);
+        let start = match (params.codec, mp4) {
+            (_, Some(m)) => m.start,
+            (CODEC_ID_OPUS, None) => track.delay.unwrap_or(0).into(),
+            // Symphonia has cut it, and counts time from the music.
+            _ => 0,
+        };
+        let mut decoder = Decoder {
+            track: track.id,
+            time_base: track.time_base,
+            start,
+            from: (start > 0).then_some(start),
+            end: mp4.and_then(|m| m.end),
+            codec: Codec::new(&params)?,
+            format: Format { rate: 0, channels: 0, bits: params.bits_per_sample.unwrap_or(16) },
+            params,
+            reader,
+            duration_ms,
+            pending: None,
+            bad: 0,
+        };
+        // Only decoded audio tells the format for certain: HE-AAC has twice
+        // the rate its container says.
+        let first = decoder.next()?.ok_or(Error::Unsupported)?;
+        decoder.format = first.format;
+        decoder.pending = Some(first);
+        Ok(decoder)
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// None if the source does not say, such as a radio station.
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+
+    /// The next samples, or None at the end.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<Block>> {
+        if let Some(block) = self.pending.take() {
+            return Ok(Some(block));
+        }
+        loop {
+            let packet = match self.reader.next_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(None),
+                // A file that was cut off ends where it ends.
+                Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(SymphoniaError::ResetRequired) => {
+                    self.codec = Codec::new(&self.params)?;
+                    continue;
+                }
+                Err(e) => return Err(read(e)),
+            };
+            if packet.track_id != self.track {
+                continue;
+            }
+            let Some(mut block) = self.codec.decode(&packet, self.format.bits)? else {
+                self.bad += 1;
+                if self.bad > MAX_BAD_PACKETS {
+                    return Err(read("too many damaged packets"));
+                }
+                continue;
+            };
+            self.bad = 0;
+            let width = block.format.channels.max(1) as usize;
+            let frames = (block.samples.len() / width) as u64;
+            let mut cut = 0;
+            if let Some(end) = self.end {
+                let keep = self.frames(end - packet.pts.get(), block.format.rate).min(frames);
+                block.samples.truncate(keep as usize * width);
+            }
+            let frames = (block.samples.len() / width) as u64;
+            if let Some(from) = self.from {
+                cut = self.frames(from - packet.pts.get(), block.format.rate).min(frames);
+                if cut < frames {
+                    self.from = None;
+                }
+            }
+            block.samples.drain(..cut as usize * width);
+            if !block.samples.is_empty() {
+                return Ok(Some(block));
+            }
+        }
+    }
+
+    /// `ticks` of the track's clock in frames; 0 if negative.
+    fn frames(&self, ticks: i64, rate: u32) -> u64 {
+        self.time_base.map_or(0, |base| {
+            (ticks.max(0) as u128 * u128::from(base.numer.get()) * u128::from(rate) / u128::from(base.denom.get())) as u64
+        })
+    }
+
+    pub fn seek(&mut self, to_ms: u64) -> Result<()> {
+        let track_id = self.track;
+        let to = |ms: u64| SeekTo::Time { time: Time::from_millis(ms as i64), track_id: Some(track_id) };
+        self.reader.seek(SeekMode::Accurate, to(to_ms.saturating_sub(PREROLL_MS))).map_err(read)?;
+        match &mut self.codec {
+            Codec::Symphonia(decoder) => decoder.reset(),
+            _ => self.codec = Codec::new(&self.params)?,
+        }
+        self.pending = None;
+        self.from = self.time_base.map(|base| {
+            self.start + (u128::from(to_ms) * u128::from(base.denom.get()) / (1000 * u128::from(base.numer.get()))) as i64
+        });
+        Ok(())
+    }
+}
