@@ -17,6 +17,8 @@ pub struct Settings {
     pub mixer_control: Option<String>,
     /// Do not start to play by itself after a restart.
     pub restore_paused: bool,
+    pub playlist_dir: Option<PathBuf>,
+    pub replay_gain: crate::replay_gain::Settings,
 }
 
 impl Default for Settings {
@@ -29,6 +31,8 @@ impl Default for Settings {
             mixer_device: "default".into(),
             mixer_control: Some("Master".into()),
             restore_paused: false,
+            playlist_dir: None,
+            replay_gain: Default::default(),
         }
     }
 }
@@ -109,6 +113,15 @@ pub fn parse(text: &str) -> Result<Settings, String> {
                 let (password, list) = value.rsplit_once('@').ok_or_else(|| failed("password needs the form \"PASSWORD@PERMISSIONS\"".into()))?;
                 passwords.push((password.to_string(), Access::parse(list).map_err(failed)?));
             }
+            "playlist_directory" => settings.playlist_dir = Some(value.into()),
+            "replaygain" => {
+                settings.replay_gain.mode = crate::replay_gain::Mode::parse(&value).ok_or_else(|| failed(format!("not a ReplayGain mode: {value}")))?;
+            }
+            "replaygain_preamp" | "replaygain_missing_preamp" => {
+                let decibels = value.parse().ok().filter(|d: &f64| d.abs() <= 15.0).ok_or_else(|| failed(format!("not -15 to 15 dB: {value}")))?;
+                let missing = name == "replaygain_missing_preamp";
+                *(if missing { &mut settings.replay_gain.missing_preamp } else { &mut settings.replay_gain.preamp }) = decibels;
+            }
             "restore_paused" => settings.restore_paused = matches!(value.as_str(), "yes" | "true" | "1"),
             "default_permissions" => default = Some(Access::parse(&value).map_err(failed)?),
             _ => {}
@@ -150,6 +163,8 @@ mod tests {
             password "pa@ss@read,add"
             default_permissions "read"
             zeroconf_name "Player"
+            replaygain "album"
+            replaygain_preamp "-3"
             input {
                 plugin "curl"
             }
@@ -168,6 +183,7 @@ mod tests {
         assert_eq!(s.listen, ["127.0.0.1:6601".parse().unwrap(), "[::1]:6601".parse().unwrap()]);
         assert_eq!(s.access.passwords, [("pa@ss".to_string(), Access::parse("read,add").unwrap())]);
         assert_eq!(s.access.default, Permissions::READ);
+        assert_eq!((s.replay_gain.mode.name(), s.replay_gain.preamp), ("album", -3.0));
         assert_eq!((s.device.as_str(), s.mixer_control.as_deref()), ("hw:1", Some("Digital")));
     }
 

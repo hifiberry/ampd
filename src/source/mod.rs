@@ -9,6 +9,7 @@ mod url;
 pub use pipe::Cancel;
 
 use crate::decode::{Decoder, Error, Result};
+use crate::replay_gain::{self, Gains};
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ pub struct Song {
     pub decoder: Decoder,
     /// None for something with a beginning and an end.
     pub stream: Option<Stream>,
+    pub gains: Gains,
 }
 
 pub fn is_url(uri: &str) -> bool {
@@ -44,8 +46,9 @@ pub fn is_url(uri: &str) -> bool {
 /// Open a song by its path in the library, or a stream by its address.
 pub fn open(music_dir: &Path, uri: &str, cancel: &Cancel) -> Result<Song> {
     if !uri.contains("://") {
-        let file = std::fs::File::open(music_dir.join(uri)).map_err(|e| Error::Read(e.into()))?;
-        return Ok(Song { decoder: Decoder::open(Box::new(file), extension(uri))?, stream: None });
+        let path = music_dir.join(uri);
+        let file = std::fs::File::open(&path).map_err(|e| Error::Read(e.into()))?;
+        return Ok(Song { decoder: Decoder::open(Box::new(file), extension(uri))?, stream: None, gains: replay_gain::read(&path) });
     }
     let failed = |e: std::io::Error| Error::Read(e.into());
     let mut url = Url::parse(uri).map_err(failed)?;
@@ -67,7 +70,7 @@ pub fn open(music_dir: &Path, uri: &str, cancel: &Cancel) -> Result<Song> {
         }).map_err(failed)?;
         if text.contains("#EXT-X-") {
             let (source, extension, stream) = hls::open(&base, text, cancel).map_err(failed)?;
-            return Ok(Song { decoder: Decoder::open(Box::new(source), Some(extension))?, stream: Some(stream) });
+            return Ok(Song { decoder: Decoder::open(Box::new(source), Some(extension))?, stream: Some(stream), gains: Gains::default() });
         }
         url = base.join(first_entry(&text).ok_or(Error::Unsupported)?).map_err(failed)?;
     }
@@ -86,10 +89,10 @@ fn play(answer: http::Answer, kind: &str, cancel: &Cancel) -> Result<Song> {
     }.to_string();
     if answer.length.is_some() {
         let source = http::File::new(answer, cancel.clone());
-        return Ok(Song { decoder: Decoder::open(Box::new(source), Some(&hint))?, stream: None });
+        return Ok(Song { decoder: Decoder::open(Box::new(source), Some(&hint))?, stream: None, gains: Gains::default() });
     }
     let (source, stream) = http::live(answer, cancel);
-    Ok(Song { decoder: Decoder::open(Box::new(source), Some(&hint))?, stream: Some(stream) })
+    Ok(Song { decoder: Decoder::open(Box::new(source), Some(&hint))?, stream: Some(stream), gains: Gains::default() })
 }
 
 fn extension(path: &str) -> Option<&str> {

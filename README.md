@@ -17,7 +17,10 @@ Works today:
   `find`, `search` and `list` with filters, browsing, cover art. Settings are
   read from an existing `mpd.conf` with `--config`
 
-Not yet: encrypted HLS, saved playlists, stickers, ReplayGain, Zeroconf.
+Saved playlists (M3U files), stickers and ReplayGain work as clients of MPD
+expect.
+
+Not yet: encrypted HLS, crossfade, Zeroconf.
 
 Volume belongs to the system: ampd drives an ALSA mixer control (`Master`) and
 has no volume of its own. Without the control, volume commands fail.

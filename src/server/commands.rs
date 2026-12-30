@@ -5,6 +5,7 @@ use crate::library::{Entry, Filter, Sort, Tag, Track};
 use crate::player::{State, Status};
 use crate::protocol::{boolean, filter, iso, number, range, seconds, tag, Result};
 use crate::queue::{self, Item, Mode, Modes};
+use crate::replay_gain;
 use std::ops::Range;
 
 impl From<queue::Error> for Ack {
@@ -57,6 +58,11 @@ const COMMANDS: &[(&str, Permissions, usize, usize)] = &[
     ("list", READ, 1, ANY),
     ("listall", READ, 0, 1),
     ("listallinfo", READ, 0, 1),
+    ("listpartitions", READ, 0, 0),
+    ("listplaylist", READ, 1, 2),
+    ("listplaylistinfo", READ, 1, 2),
+    ("listplaylists", READ, 0, 0),
+    ("load", ADD, 1, 3),
     ("lsinfo", READ, 0, 1),
     ("move", PLAYER, 2, 2),
     ("moveid", PLAYER, 2, 2),
@@ -68,8 +74,15 @@ const COMMANDS: &[(&str, Permissions, usize, usize)] = &[
     ("ping", NONE, 0, 0),
     ("play", PLAYER, 0, 1),
     ("playid", PLAYER, 0, 1),
+    ("playlistadd", CONTROL, 2, 3),
+    ("playlistclear", CONTROL, 1, 1),
+    ("playlistdelete", CONTROL, 2, 2),
+    ("playlistfind", READ, 1, ANY),
     ("playlistid", READ, 0, 1),
     ("playlistinfo", READ, 0, 1),
+    ("playlistlength", READ, 1, 1),
+    ("playlistmove", CONTROL, 3, 3),
+    ("playlistsearch", READ, 1, ANY),
     ("plchanges", READ, 1, 2),
     ("plchangesposid", READ, 1, 2),
     ("previous", PLAYER, 0, 0),
@@ -78,9 +91,14 @@ const COMMANDS: &[(&str, Permissions, usize, usize)] = &[
     ("repeat", PLAYER, 1, 1),
     ("replay_gain_mode", PLAYER, 1, 1),
     ("replay_gain_status", READ, 0, 0),
+    ("rename", CONTROL, 2, 2),
     ("rescan", CONTROL, 0, 1),
+    ("rm", CONTROL, 1, 1),
+    ("save", CONTROL, 1, 2),
     ("search", READ, 1, ANY),
     ("searchadd", ADD, 1, ANY),
+    ("searchaddpl", CONTROL, 2, ANY),
+    ("searchcount", READ, 1, ANY),
     ("seek", PLAYER, 2, 2),
     ("seekcur", PLAYER, 1, 1),
     ("seekid", PLAYER, 2, 2),
@@ -89,6 +107,7 @@ const COMMANDS: &[(&str, Permissions, usize, usize)] = &[
     ("single", PLAYER, 1, 1),
     ("stats", READ, 0, 0),
     ("status", READ, 0, 0),
+    ("sticker", ADMIN, 3, 7),
     ("stop", PLAYER, 0, 0),
     ("swap", PLAYER, 2, 2),
     ("swapid", PLAYER, 2, 2),
@@ -234,12 +253,112 @@ impl Server {
                 }
             }
             "outputs" => out.push("outputid: 0\noutputname: default\nplugin: alsa\noutputenabled: 1\n"),
-            "replay_gain_status" => out.push("replay_gain_mode: off\n"),
+            "listpartitions" => out.pair("partition", "default"),
+            "replay_gain_status" => out.pair("replay_gain_mode", player.replay_gain().mode.name()),
             "replay_gain_mode" => {
-                if first != "off" {
-                    warn_replay_gain();
-                    return Err(Ack::argument("ReplayGain is not supported yet"));
+                let mode = replay_gain::Mode::parse(first).ok_or_else(|| Ack::argument("Unrecognized replay gain mode"))?;
+                player.set_replay_gain(replay_gain::Settings { mode, ..player.replay_gain() });
+            }
+            "sticker" => {
+                let (lines, changed) = self.stickers.command(args, |uri| Ok(self.lib.song(uri)?.is_some()))?;
+                lines.iter().for_each(|(key, value)| out.pair(key, value));
+                if changed {
+                    self.tell("sticker");
                 }
+            }
+
+            "listplaylists" => self.playlist_names(out),
+            "listplaylist" | "listplaylistinfo" => {
+                let songs = self.playlists.read(first)?;
+                let range = within(arg(1).map_or(Ok(0..usize::MAX), range)?, songs.len())?;
+                for uri in &songs[range] {
+                    match self.lib.song(uri)?.filter(|_| name == "listplaylistinfo") {
+                        Some(track) => song(&track, client, out),
+                        None => out.pair("file", uri),
+                    }
+                }
+            }
+            "playlistlength" => {
+                let songs = self.playlists.read(first)?;
+                let mut length = 0;
+                for uri in &songs {
+                    length += self.lib.song(uri)?.map_or(0, |t| t.duration_ms);
+                }
+                out.pair("songs", songs.len());
+                out.pair("playtime", length.div_ceil(1000));
+            }
+            "load" => {
+                let songs = if first.contains("://") {
+                    address(first)?;
+                    vec![first.to_string()]
+                } else {
+                    let songs = self.playlists.read(first)?;
+                    let range = within(arg(1).map_or(Ok(0..usize::MAX), range)?, songs.len())?;
+                    self.playable(&songs[range])?
+                };
+                self.insert(songs, arg(2))?;
+            }
+            "save" => {
+                let mut songs = player.queue(|q| q.items().iter().map(|i| i.uri.clone()).collect::<Vec<_>>());
+                let exists = self.playlists.exists(first)?;
+                match second {
+                    "" | "create" if exists => return Err(Ack::new(Code::Exist, "Playlist already exists")),
+                    "append" | "replace" if !exists => return Err(Ack::new(Code::NoExist, "No such playlist")),
+                    "append" => songs.splice(0..0, self.playlists.read(first)?).for_each(drop),
+                    "" | "create" | "replace" => {}
+                    _ => return Err(Ack::argument("Unrecognized save mode, expected one of 'create', 'append', 'replace'")),
+                }
+                self.keep_playlist(first, &songs)?;
+            }
+            "playlistadd" | "searchaddpl" => {
+                let more = if name == "searchaddpl" {
+                    let q = search(&args[1..], true)?;
+                    self.found(&q)?
+                } else if second.contains("://") {
+                    address(second)?;
+                    vec![second.to_string()]
+                } else {
+                    let songs = self.lib.paths(second.trim_matches('/'))?;
+                    if songs.is_empty() {
+                        return Err(no_such_directory());
+                    }
+                    songs
+                };
+                let mut songs = if self.playlists.exists(first)? { self.playlists.read(first)? } else { Vec::new() };
+                let at = match arg(2).filter(|_| name == "playlistadd") {
+                    Some(at) => number::<u32>(at)? as usize,
+                    None => songs.len(),
+                };
+                if at > songs.len() {
+                    return Err(queue::Error::BadPosition.into());
+                }
+                songs.splice(at..at, more);
+                self.keep_playlist(first, &songs)?;
+            }
+            "playlistclear" => self.keep_playlist(first, &[])?,
+            "playlistdelete" => {
+                let mut songs = self.playlists.read(first)?;
+                songs.drain(within(range(second)?, songs.len())?);
+                self.keep_playlist(first, &songs)?;
+            }
+            "playlistmove" => {
+                let mut songs = self.playlists.read(first)?;
+                let from = within(range(second)?, songs.len())?;
+                let to = number::<u32>(&args[2])? as usize;
+                let moved: Vec<String> = songs.drain(from).collect();
+                if to > songs.len() {
+                    return Err(queue::Error::BadPosition.into());
+                }
+                songs.splice(to..to, moved);
+                self.keep_playlist(first, &songs)?;
+            }
+            "rename" => {
+                self.playlists.rename(first, second)?;
+                self.tell("stored_playlist");
+            }
+            "rm" => {
+                self.playlists.remove(first)?;
+                self.tell("stored_playlist");
             }
 
             "status" => self.status(out),
@@ -310,12 +429,7 @@ impl Server {
             }
             "findadd" | "searchadd" => {
                 let q = search(args, name == "searchadd")?;
-                let mut songs = Vec::new();
-                self.lib.each_song(&q.filter, q.sort, q.window, &mut |t| {
-                    songs.push(t.path);
-                    true
-                })?;
-                self.insert(songs, q.position.as_deref())?;
+                self.insert(self.found(&q)?, q.position.as_deref())?;
             }
             "clear" => player.edit(|q| {
                 q.clear();
@@ -401,6 +515,13 @@ impl Server {
                 }
             }
 
+            "playlistfind" | "playlistsearch" => {
+                let q = search(args, name == "playlistsearch")?;
+                let found: std::collections::HashSet<String> = self.found(&Search { window: 0..usize::MAX, ..q })?.into_iter().collect();
+                let mut items = player.queue(|q| self.slice(q.items(), 0..q.items().len()));
+                items.retain(|(_, i)| found.contains(&i.uri));
+                self.queue_songs(items.into_iter().skip(q.window.start).take(q.window.len()), client, out)?;
+            }
             "find" | "search" => {
                 let q = search(args, name == "search")?;
                 self.lib.each_song(&q.filter, q.sort, q.window, &mut |t| {
@@ -408,8 +529,8 @@ impl Server {
                     !out.gone
                 })?;
             }
-            "count" => {
-                let (songs, length) = self.lib.count(&filter(args, false)?)?;
+            "count" | "searchcount" => {
+                let (songs, length) = self.lib.count(&filter(args, name == "searchcount")?)?;
                 out.pair("songs", songs);
                 out.pair("playtime", length.div_ceil(1000));
             }
@@ -429,6 +550,10 @@ impl Server {
                             }
                         }
                     }
+                }
+                // Older clients look for playlists here.
+                if path.is_empty() {
+                    self.playlist_names(out);
                 }
             }
             "listall" | "listallinfo" => {
@@ -480,6 +605,48 @@ impl Server {
             _ => return Err(Ack::new(Code::System, "this command was forgotten")),
         }
         Ok(())
+    }
+
+    fn tell(&self, name: &str) {
+        let _ = self.changes.send(subsystem(name).unwrap_or_default());
+    }
+
+    fn keep_playlist(&self, name: &str, songs: &[String]) -> Result<()> {
+        if songs.len() > queue::MAX_LENGTH {
+            return Err(queue::Error::Full.into());
+        }
+        self.playlists.write(name, songs)?;
+        self.tell("stored_playlist");
+        Ok(())
+    }
+
+    fn playlist_names(&self, out: &mut Out) {
+        for (name, changed) in self.playlists.list() {
+            out.pair("playlist", name);
+            out.pair("Last-Modified", iso(changed));
+        }
+    }
+
+    /// Of what a playlist names, songs of the library and addresses.
+    fn playable(&self, songs: &[String]) -> Result<Vec<String>> {
+        let mut found = Vec::with_capacity(songs.len());
+        for uri in songs {
+            if if uri.contains("://") { address(uri).is_ok() } else { self.lib.song(uri)?.is_some() } {
+                found.push(uri.clone());
+            } else {
+                log::warn!("a playlist names {uri}, which is not in the library");
+            }
+        }
+        Ok(found)
+    }
+
+    fn found(&self, q: &Search) -> Result<Vec<String>> {
+        let mut songs = Vec::new();
+        self.lib.each_song(&q.filter, q.sort, q.window.clone(), &mut |t| {
+            songs.push(t.path);
+            true
+        })?;
+        Ok(songs)
     }
 
     fn slice(&self, items: &[Item], range: Range<usize>) -> Vec<(usize, Item)> {

@@ -16,6 +16,7 @@ pub enum Code {
     TooLarge = 51,
     System = 52,
     PlayerSync = 55,
+    Exist = 56,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

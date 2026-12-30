@@ -36,7 +36,7 @@ fn start(music: Music, access: Access, mixer: Option<Arc<dyn Mixer>>) -> Daemon 
     let dir = music.dir();
     let player = Player::new(Arc::new(move |uri: &str, cancel: &Cancel| ampd::source::open(&dir, uri, cancel)), Box::new(Null::default()));
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let server = Server::new(lib.clone(), Arc::new(player), mixer, access);
+    let server = Server::new(lib.clone(), Arc::new(player), mixer, access, music.tmp.path().join("playlists"), &music.tmp.path().join("stickers.db")).unwrap();
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
     runtime.spawn(server.serve(listener));
@@ -405,4 +405,100 @@ fn places_relative_to_the_current_song() {
     assert!(c.ask("move 2 +0")[0].starts_with("ACK [2@0] {move}"), "a song has no place relative to itself");
     assert_eq!(c.ask("addid mix/3.flac +1"), ["Id: 5"]);
     assert_eq!(ids(&mut c), "42315");
+}
+
+#[test]
+fn saved_playlists() {
+    let d = daemon();
+    let mut c = Raw::new(&d);
+    let mut other = Raw::new(&d);
+    c.ask("add abba");
+    other.send("idle stored_playlist");
+    assert!(c.ask("save one").is_empty());
+    assert_eq!(other.answer(), ["changed: stored_playlist"]);
+    assert_eq!(c.ask("save one"), ["ACK [56@0] {save} Playlist already exists"]);
+    assert!(c.ask("save one append").is_empty());
+    assert_eq!(c.get("listplaylist one", "file").len(), 4);
+    assert!(c.ask("save one replace").is_empty());
+    let text = std::fs::read_to_string(d._music.tmp.path().join("playlists/one.m3u")).unwrap();
+    assert_eq!(text, "abba/gold/1.flac\nabba/gold/2.flac\n", "MPD can read it too");
+    assert_eq!(c.get("listplaylists", "playlist"), ["one"]);
+    assert!(c.ask("listplaylists")[1].starts_with("Last-Modified: 20"));
+    assert_eq!(c.get("listplaylistinfo one 1:2", "Title"), ["Waterloo"]);
+    assert_eq!(c.ask("playlistlength one"), ["songs: 2", "playtime: 1"]);
+    c.ask("playlistadd one mix");
+    c.ask("playlistadd new http://x.invalid/a");
+    c.ask("playlistmove one 2 0");
+    c.ask("playlistdelete one 1");
+    assert_eq!(c.get("listplaylist one", "file"), ["mix/3.flac", "abba/gold/2.flac"]);
+    c.ask("clear");
+    c.ask("load one 1:");
+    c.ask("load one 0:1 0");
+    assert_eq!(c.get("playlistinfo", "file"), ["mix/3.flac", "abba/gold/2.flac"]);
+    c.ask("rename one two");
+    assert!(c.ask("searchaddpl found album gol").is_empty());
+    assert_eq!(c.get("listplaylist found", "file").len(), 2);
+    c.ask("playlistclear found");
+    assert!(c.ask("listplaylist found").is_empty());
+    for (cmd, reply) in [
+        ("listplaylist none", "ACK [50@0] {listplaylist} No such playlist"), ("load none", "ACK [50@0] {load} No such playlist"),
+        ("rm none", "ACK [50@0] {rm} No such playlist"), ("rename two new", "ACK [56@0] {rename} Playlist exists already"),
+        ("save a/b", "ACK [2@0] {save} Bad playlist name"), ("save ../x", "ACK [2@0] {save} Bad playlist name"),
+        ("save \"\"", "ACK [2@0] {save} Bad playlist name"), ("rm ../library", "ACK [2@0] {rm} Bad playlist name"),
+        ("playlistdelete two 9", "ACK [2@0] {playlistdelete} Bad song index"),
+        ("playlistadd two nowhere", "ACK [50@0] {playlistadd} No such directory"),
+    ] {
+        assert_eq!(c.ask(cmd), [reply], "{cmd}");
+    }
+    assert!(c.ask("rm two").is_empty());
+}
+
+/// A playlist is a file anyone can write; it must not lead out of the music.
+#[test]
+fn a_playlist_from_elsewhere_loads_only_music() {
+    let d = daemon();
+    let dir = d._music.tmp.path().join("playlists");
+    std::fs::create_dir_all(&dir).unwrap();
+    let inside = d.lib.music_dir().join("mix/3.flac");
+    std::fs::write(dir.join("x.m3u"), format!("\u{feff}#EXTM3U\r\n#EXTINF:1,x\r\n{}\r\n/etc/passwd\r\n../library.db\r\nhttp://x.invalid/a\r\n", inside.display())).unwrap();
+    let mut c = Raw::new(&d);
+    assert_eq!(c.get("listplaylist x", "file").len(), 4, "the comment behind the byte order mark is none of them");
+    assert!(c.ask("load x").is_empty());
+    assert_eq!(c.get("playlistinfo", "file"), ["mix/3.flac", "http://x.invalid/a"]);
+}
+
+#[test]
+fn stickers() {
+    let d = daemon();
+    let mut c = Raw::new(&d);
+    assert!(c.ask("sticker set song mix/3.flac rating 5").is_empty());
+    c.ask("sticker set song abba/gold/1.flac rating 10");
+    assert_eq!(c.ask("sticker get song mix/3.flac rating"), ["sticker: rating=5"]);
+    assert_eq!(c.ask("sticker list song mix/3.flac"), ["sticker: rating=5"]);
+    assert_eq!(c.ask("sticker find song \"\" rating"), ["file: abba/gold/1.flac", "sticker: rating=10", "file: mix/3.flac", "sticker: rating=5"]);
+    assert_eq!(c.ask("sticker find song mix rating"), ["file: mix/3.flac", "sticker: rating=5"]);
+    assert_eq!(c.get("sticker find song \"\" rating = 5", "file"), ["mix/3.flac"]);
+    assert_eq!(c.get("sticker find song \"\" rating gt 6", "file"), ["abba/gold/1.flac"], "as numbers");
+    c.ask("sticker inc song mix/3.flac rating 2");
+    assert_eq!(c.ask("sticker get song mix/3.flac rating"), ["sticker: rating=7"]);
+    assert!(c.ask("sticker delete song mix/3.flac rating").is_empty());
+    assert_eq!(c.ask("sticker delete song mix/3.flac rating"), ["ACK [50@0] {sticker} no such sticker: \"rating\""]);
+    assert_eq!(c.ask("sticker get song mix/3.flac rating"), ["ACK [50@0] {sticker} no such sticker: \"rating\""]);
+    assert_eq!(c.ask("sticker set song nowhere rating 5"), ["ACK [50@0] {sticker} No such song"]);
+}
+
+#[test]
+fn searching_the_queue_and_the_rest() {
+    let d = daemon();
+    let mut c = Raw::new(&d);
+    c.ask("add mix");
+    c.ask("add abba");
+    assert_eq!(c.get("playlistfind title Waterloo", "Pos"), ["2"]);
+    assert_eq!(c.get("playlistsearch title wat", "file"), ["abba/gold/2.flac"]);
+    assert_eq!(c.ask("searchcount album gold"), ["songs: 2", "playtime: 1"]);
+    assert_eq!(c.ask("replay_gain_status"), ["replay_gain_mode: off"]);
+    c.ask("replay_gain_mode album");
+    assert_eq!(c.ask("replay_gain_status"), ["replay_gain_mode: album"]);
+    assert_eq!(c.ask("replay_gain_mode foo"), ["ACK [2@0] {replay_gain_mode} Unrecognized replay gain mode"]);
+    assert_eq!(c.ask("listpartitions"), ["partition: default"]);
 }

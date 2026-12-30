@@ -440,3 +440,25 @@ fn a_dead_station_can_be_left_at_once() {
     assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
     assert_eq!(out.get(|h| h.samples.len()), SONG);
 }
+
+/// Samples come out unchanged unless a gain is asked for and there is one.
+#[test]
+fn replay_gain_makes_songs_equally_loud() {
+    use ampd::replay_gain::{Mode, Settings};
+    use lofty::tag::ItemKey;
+    let m = common::Music::new();
+    m.song("a.flac", &[(ItemKey::ReplayGainTrackGain, "-6.02 dB"), (ItemKey::ReplayGainAlbumGain, "+12.04 dB"), (ItemKey::ReplayGainAlbumPeak, "0.5")]);
+    let loudness = |mode| {
+        let (dir, out) = (m.dir(), Recorder::default());
+        let p = Player::new(Arc::new(move |uri: &str, c: &Cancel| source::open(&dir, uri, c)), Box::new(out.clone()));
+        p.set_replay_gain(Settings { mode, ..Default::default() });
+        p.edit(|q| q.insert(vec!["a.flac".into()], None)).unwrap();
+        out.allow(ALL);
+        p.play(None).unwrap();
+        wait("the end", || p.status().state == State::Stop);
+        out.get(|h| h.samples.iter().map(|s| f64::from(*s).abs()).fold(0.0, f64::max))
+    };
+    let plain = loudness(Mode::Off);
+    assert!((loudness(Mode::Track) / plain - 0.5).abs() < 0.001);
+    assert!((loudness(Mode::Album) / plain - 2.0).abs() < 0.001, "no more than the peak allows");
+}
