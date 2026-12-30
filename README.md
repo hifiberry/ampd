@@ -8,6 +8,16 @@ Works today:
 
 - the music library: scanning, SQLite, search
 - the [library interface](docs/library-api.md), local HTTP for audiocontrol
+- gapless playback of local FLAC, MP3, AAC, ALAC, Vorbis, Opus, WAV and AIFF
+  files through ALSA
+- the MPD protocol as far as audiocontrol needs it: queue, playback, `idle`,
+  `find`, `search` and `list` with filters, browsing, cover art. Settings are
+  read from an existing `mpd.conf` with `--config`
+
+Not yet: radio, saved playlists, stickers, ReplayGain, Zeroconf.
+
+Volume belongs to the system: ampd drives an ALSA mixer control (`Master`) and
+has no volume of its own. Without the control, volume commands fail.
 
 ## Build and test
 
@@ -15,9 +25,13 @@ Rust 1.89 or newer and a C compiler, for the bundled SQLite.
 
 ```sh
 cargo test
-cargo run --release -- --music-dir ~/Music --db /tmp/library.db
+cargo run --release -- --music-dir ~/Music --db /tmp/library.db --output null
 curl 'http://127.0.0.1:6601/albums?limit=5'
 ```
+
+Sound needs `--features alsa-output` and the ALSA headers (`libasound2-dev`).
+Without them there is only `--output null`, which plays nothing at the right
+speed.
 
 `tests/fixtures/make.sh` regenerates the audio files the tests use.
 
@@ -27,3 +41,6 @@ curl 'http://127.0.0.1:6601/albums?limit=5'
 at most during the first scan, 15 MB when started again, all albums as JSON in
 16 ms, a search in 3 ms. The files were generated and hold tags but no audio,
 so scan times say nothing about real music. Not yet measured on a Raspberry Pi.
+
+Over the MPD protocol, the way audiocontrol reads everything (windows of 5,000
+songs) takes 1.35 s for the same library, with 29 MB of memory at most.

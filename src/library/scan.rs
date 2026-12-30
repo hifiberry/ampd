@@ -228,6 +228,7 @@ impl Library {
         })?;
 
         self.remove_missing(&seen, unavailable, &mut report)?;
+        self.updated.store(unix(std::time::SystemTime::now()), Ordering::Relaxed);
         log::info!("scan finished: {report:?}");
         Ok(report)
     }

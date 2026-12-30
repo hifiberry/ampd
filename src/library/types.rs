@@ -72,6 +72,9 @@ pub struct Track {
     pub channels: Option<u32>,
     /// False for a format ampd has no decoder for.
     pub playable: bool,
+    /// When the file changed, in seconds since 1970.
+    #[serde(skip)]
+    pub modified: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]

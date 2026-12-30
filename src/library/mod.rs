@@ -6,18 +6,20 @@ mod db;
 mod enrich;
 mod query;
 mod scan;
+mod select;
 mod split;
 mod tags;
 mod text;
 mod types;
 
 pub use cover::Image;
+pub use select::{Entry, Filter, Match, Sort, Tag};
 pub use split::DEFAULT_SEPARATORS;
 pub use types::*;
 
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast;
 
@@ -59,6 +61,8 @@ pub struct Library {
     readers: Mutex<Vec<Connection>>,
     events: broadcast::Sender<Event>,
     scanning: AtomicBool,
+    /// When the last scan ended, in seconds since 1970.
+    updated: AtomicU64,
     requested: Mutex<Requested>,
 }
 
@@ -69,8 +73,13 @@ struct Requested {
     again: bool,
 }
 
+fn unix(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 impl Library {
     pub fn open(config: Config) -> Result<Library> {
+        let changed = std::fs::metadata(&config.db).ok().and_then(|m| m.modified().ok());
         let writer = db::open_or_rebuild(&config.db)?;
         Ok(Library {
             config,
@@ -78,6 +87,7 @@ impl Library {
             readers: Mutex::new(Vec::new()),
             events: broadcast::channel(64).0,
             scanning: AtomicBool::new(false),
+            updated: AtomicU64::new(changed.map_or(0, unix)),
             requested: Mutex::default(),
         })
     }
@@ -88,6 +98,11 @@ impl Library {
 
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::SeqCst)
+    }
+
+    /// When the last scan ended, in seconds since 1970.
+    pub fn updated(&self) -> u64 {
+        self.updated.load(Ordering::Relaxed)
     }
 
     /// Scan in the background. A request made while a scan runs starts one more

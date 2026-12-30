@@ -70,4 +70,14 @@ impl Library {
         let path = self.music_dir().join(&track.path);
         Ok(in_file(&path).or_else(|| path.parent().and_then(in_folder)))
     }
+
+    /// The image in a song's folder.
+    pub fn folder_cover(&self, path: &str) -> Option<Image> {
+        self.music_dir().join(path).parent().and_then(in_folder)
+    }
+
+    /// The image inside a song's file.
+    pub fn embedded_cover(&self, path: &str) -> Option<Image> {
+        in_file(&self.music_dir().join(path))
+    }
 }
