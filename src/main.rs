@@ -67,6 +67,18 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args, String> {
 
 type Sound = (Box<dyn Output>, Option<Arc<dyn Mixer>>);
 
+#[cfg(feature = "alsa-output")]
+fn sound(silent: bool, settings: &Settings) -> Result<Sound, String> {
+    if silent {
+        return Ok((Box::new(Null::default()), None));
+    }
+    let mixer = settings.mixer_control.as_ref().map(|control| -> Arc<dyn Mixer> {
+        ampd::output::alsa::Control::new(&settings.mixer_device, control)
+    });
+    Ok((Box::new(ampd::output::alsa::Alsa::new(&settings.device)), mixer))
+}
+
+#[cfg(not(feature = "alsa-output"))]
 fn sound(silent: bool, _settings: &Settings) -> Result<Sound, String> {
     if silent {
         return Ok((Box::new(Null::default()), None));

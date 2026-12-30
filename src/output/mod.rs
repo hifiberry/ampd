@@ -1,6 +1,9 @@
 //! Where samples go.
 
+#[cfg(feature = "alsa-output")]
+pub mod alsa;
 mod null;
+pub mod scale;
 
 pub use null::Null;
 
