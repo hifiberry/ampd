@@ -18,7 +18,7 @@ pub use types::*;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast;
 
 /// Idle read connections worth keeping; each holds a page cache.
@@ -59,6 +59,14 @@ pub struct Library {
     readers: Mutex<Vec<Connection>>,
     events: broadcast::Sender<Event>,
     scanning: AtomicBool,
+    requested: Mutex<Requested>,
+}
+
+/// Scans asked for with [`Library::request_scan`].
+#[derive(Default)]
+struct Requested {
+    running: bool,
+    again: bool,
 }
 
 impl Library {
@@ -70,6 +78,7 @@ impl Library {
             readers: Mutex::new(Vec::new()),
             events: broadcast::channel(64).0,
             scanning: AtomicBool::new(false),
+            requested: Mutex::default(),
         })
     }
 
@@ -79,6 +88,28 @@ impl Library {
 
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::SeqCst)
+    }
+
+    /// Scan in the background. A request made while a scan runs starts one more
+    /// when it ends: the change it is about may be in a folder already passed.
+    pub fn request_scan(self: &Arc<Self>) {
+        let lib = self.clone();
+        let mut requested = self.requested.lock().unwrap_or_else(|e| e.into_inner());
+        if requested.running {
+            requested.again = true;
+            return;
+        }
+        requested.running = true;
+        std::thread::spawn(move || loop {
+            if let Err(e) = lib.scan() {
+                log::error!("scan failed: {e}");
+            }
+            let mut requested = lib.requested.lock().unwrap_or_else(|e| e.into_inner());
+            requested.running = std::mem::take(&mut requested.again);
+            if !requested.running {
+                break;
+            }
+        });
     }
 
     /// Everything that happens from now on. A receiver that falls behind is
