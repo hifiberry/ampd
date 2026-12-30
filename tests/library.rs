@@ -124,6 +124,8 @@ fn a_changed_file_moves_to_its_new_album() {
         .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
     assert_eq!(lib.scan().unwrap().updated, 1);
     assert_eq!(names(&all_albums(&lib)), ["A much longer new name"]);
+    let found = |t: &str| lib.tracks(&TrackQuery { text: Some(t.into()), ..Default::default() }).unwrap().len();
+    assert_eq!((found("old"), found("longer")), (0, 1), "the search index follows");
     assert_eq!(artist_names(&lib), ["Z"]);
     assert_ne!(lib.status().unwrap().version, v);
 }
@@ -204,7 +206,7 @@ fn text_filters_ignore_case_and_accents() {
     let q = |t: &str| lib.albums(&AlbumQuery { text: Some(t.into()), ..Default::default() }).unwrap();
     assert_eq!(names(&q("bjork")), ["Homogenic"]);
     assert_eq!(names(&q("GENIC")), ["Homogenic"]);
-    assert_eq!(names(&q("0%")), ["100% Pure"], "% is an ordinary character");
+    assert_eq!(names(&q("%")), ["100% Pure"], "% is an ordinary character");
     let t = |t: &str| lib.tracks(&TrackQuery { text: Some(t.into()), ..Default::default() }).unwrap().len();
     assert_eq!(t("joga"), 1);
     assert_eq!(t("jo bjo"), 1, "every word may be the start of a word");
