@@ -38,7 +38,7 @@ fn shares_are_linked_and_the_users_files_are_left_alone() {
     assert!(run(&[]).ends_with(&format!("<--config><{}><--mixer><hw:1><Digital Volume>", config.display())));
     assert_eq!(std::fs::read_link(music.join("nas one")).unwrap(), shares.join("nas one"));
     assert!(music.join("mine/a.flac").is_file(), "a folder of the same name is never replaced");
-    assert!(!music.join("mine").is_symlink());
+    assert_eq!(std::fs::read_dir(music.join("mine")).unwrap().count(), 1, "nor gets anything put into it");
     assert!(!music.join("dead").is_symlink() && music.join("alive").is_symlink());
     assert!(!music.join("not-mounted").is_symlink());
 
@@ -47,6 +47,8 @@ fn shares_are_linked_and_the_users_files_are_left_alone() {
     assert!(!music.join("nas one").is_symlink());
 
     // Without an answer about the card, what is configured counts.
-    tool(&bin, "config-soundcard", "exit 1");
-    assert!(run(&[]).ends_with("mpd.conf>"));
+    for broken in ["exit 1", "case $2 in --hw) echo 1;; esac"] {
+        tool(&bin, "config-soundcard", broken);
+        assert!(run(&[]).ends_with("mpd.conf>"), "{broken}");
+    }
 }
