@@ -1,16 +1,18 @@
 //! From bytes to samples.
 //!
 //! Symphonia takes the containers apart and decodes most formats. AAC goes to
-//! rusty_aac, because Symphonia leaves out the high half of HE-AAC, and Opus to
-//! ruopus. Samples are 32 bit and fill the range from the top, so whole-number
-//! formats pass through unchanged.
+//! rusty_aac, because Symphonia leaves out the high half of HE-AAC, Opus to
+//! ruopus, and AC-3 and E-AC-3 to filmcraft-ac3. Of Dolby Atmos in E-AC-3 that
+//! is the 5.1 mix every such file has. Samples are 32 bit and fill the range
+//! from the top, so whole-number formats pass through unchanged.
 
 mod mp4;
 
+use filmcraft_ac3::Decoder as Ac3Decoder;
 use rusty_aac::AacDecoder;
 use ruopus::OpusDecoder;
 use std::error::Error as StdError;
-use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_OPUS};
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_AC3, CODEC_ID_EAC3, CODEC_ID_OPUS};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
@@ -52,6 +54,7 @@ enum Codec {
     Symphonia(Box<dyn AudioDecoder>),
     Aac(Box<AacDecoder>),
     Opus(Box<OpusDecoder>, u32),
+    Ac3(Box<Ac3Decoder>),
 }
 
 /// Damaged packets in a row after which a song is given up.
@@ -84,9 +87,33 @@ pub struct Decoder {
     bad: u32,
 }
 
-fn to_i32(samples: &[f32]) -> Vec<i32> {
+/// All that one packet holds: E-AC-3 may put several short frames in it, and
+/// frames with more channels than 5.1, which the decoder passes over.
+fn decode_ac3(decoder: &mut Ac3Decoder, mut data: &[u8]) -> filmcraft_ac3::Result<(u32, u32, Vec<i32>)> {
+    let (mut rate, mut width, mut samples) = (0, 0, Vec::new());
+    while !data.is_empty() {
+        let size = filmcraft_ac3::parse_header(data)?.frame_bytes;
+        let frame = decoder.decode(data)?;
+        data = data.get(size..).unwrap_or_default();
+        let Some(first) = frame.channels.first() else { continue };
+        if width != 0 && (rate, width) != (frame.header.sample_rate, frame.channels.len()) {
+            return Err(filmcraft_ac3::Error::Invalid("the format changes within a packet"));
+        }
+        (rate, width) = (frame.header.sample_rate, frame.channels.len());
+        for i in 0..first.len() {
+            samples.extend(frame.channels.iter().map(|c| sample(c[i])));
+        }
+    }
+    Ok((rate, width as u32, samples))
+}
+
+fn sample(s: f32) -> i32 {
     // `as` limits what is out of range.
-    samples.iter().map(|s| (f64::from(*s) * 2_147_483_648.0) as i32).collect()
+    (f64::from(s) * 2_147_483_648.0) as i32
+}
+
+fn to_i32(samples: &[f32]) -> Vec<i32> {
+    samples.iter().map(|s| sample(*s)).collect()
 }
 
 impl Codec {
@@ -109,6 +136,7 @@ impl Codec {
                 let decoder = OpusDecoder::try_with_rate(48_000, channels).map_err(|_| Error::Unsupported)?;
                 Ok(Codec::Opus(Box::new(decoder), channels as u32))
             }
+            CODEC_ID_AC3 | CODEC_ID_EAC3 => Ok(Codec::Ac3(Box::default())),
             _ => symphonia::default::get_codecs()
                 .make_audio_decoder(p, &AudioDecoderOptions::default())
                 .map(Codec::Symphonia)
@@ -145,6 +173,13 @@ impl Codec {
                 Ok(samples) => (48_000, *channels, to_i32(&samples)),
                 Err(e) => {
                     log::debug!("damaged packet: {e:?}");
+                    return None;
+                }
+            },
+            Codec::Ac3(decoder) => match decode_ac3(decoder, &packet.data) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    log::debug!("damaged packet: {e}");
                     return None;
                 }
             },
