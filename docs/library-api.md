@@ -9,6 +9,7 @@ Ask for what you need when you need it. There is no reason to keep a copy.
 | Request | Answer |
 |---|---|
 | `GET /library` | counts, `scanning`, `version`, `generation` |
+| `GET /library/scan` | what the running scan does and how far it is |
 | `GET /albums` | `{"version", "albums": [...]}`, by name, without tracks |
 | `GET /albums/{id}` | the album with its `tracks` in playing order |
 | `GET /artists`, `GET /artists/{id}` | album artists with `album_count` and `metadata`; the biography only with one artist |
@@ -53,8 +54,43 @@ Compare both for equality only. `/events` sends the current state first, then:
 
 ```json
 {"type": "changed", "version": "...", "generation": "..."}
-{"type": "scan", "running": true, "done": 1500}
+{"type": "scan", "running": true, "percent": 5.8, ...}
 ```
+
+## The scan
+
+`GET /library/scan` answers at any time. `/events` sends the same with
+`"type": "scan"` at the start of a scan, about every three seconds and at its
+end.
+
+```json
+{
+  "running": true, "started": 1798693980, "elapsed_s": 1140,
+  "files_found": 212135, "counted": true,
+  "to_read": 212135, "read": 12497, "unreadable": 0,
+  "percent": 5.8, "remaining_s": 16740,
+  "folder": null,
+  "reading": ["ABBA/Gold/02 Knowing Me.flac"],
+  "song": {"path": "ABBA/Gold/01 Dancing Queen.flac", "title": "Dancing Queen",
+           "artist": "ABBA", "album": "Gold"},
+  "last": null
+}
+```
+
+- A scan looks through all folders (`folder` is the one it is in) and at the
+  same time reads the tags of the new and changed files: `read` of `to_read`.
+  `counted` is true once all folders are done and the numbers are final.
+- A new song is in the library as soon as its file is found. Until its tags are
+  read, artist, album, title, track and year are what the names of the file and
+  its folders say. The first scan lists all songs like this before it reads any
+  tags. An album whose tags differ from its folder gets another id with them.
+- `percent` is about all files, `remaining_s` follows the pace of the last five
+  minutes. Both are null while they cannot be known: the total is only known
+  once `counted`, or from the last complete scan.
+- `reading` are the files being read now, `song` is the one read last.
+- `last` is how the last scan since the start of ampd ended: `finished`,
+  `took_s`, `added`, `updated`, `removed`, `unavailable` (folders that could not
+  be read; their songs were kept) and `error`, if it was broken off.
 
 ## Enrichment
 

@@ -153,6 +153,16 @@ pub fn use_separators(conn: &mut Connection, separators: &[String]) -> rusqlite:
     tx.commit()
 }
 
+/// How many music files the last complete scan found.
+pub fn known_files(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    conn.query_row("SELECT CAST(value AS INTEGER) FROM setting WHERE name = 'files'", [], |r| r.get::<_, i64>(0))
+        .optional().map(|n| n.map(|n| n as u64))
+}
+
+pub fn set_known_files(conn: &Connection, files: u64) -> rusqlite::Result<()> {
+    conn.execute("INSERT OR REPLACE INTO setting VALUES('files', ?)", [files.to_string()]).map(drop)
+}
+
 /// The album of the songs that name none.
 pub const UNKNOWN: &str = "Unknown Album";
 

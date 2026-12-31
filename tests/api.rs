@@ -167,6 +167,9 @@ fn events_start_with_the_state_and_follow_an_update() {
         }
     }
     assert!(types.contains(&"changed".to_string()));
+    let scan = s.get("/library/scan");
+    assert_eq!((&scan["running"], &scan["percent"], &scan["reading"]), (&json!(false), &Value::Null, &json!([])));
+    assert_eq!((&scan["last"]["added"], &scan["last"]["error"]), (&json!(1), &Value::Null));
     assert_eq!(s.get("/library")["albums"], 3);
 }
 
@@ -186,7 +189,7 @@ fn an_update_asked_for_during_a_scan_scans_again() {
     let mut until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while std::time::Instant::now() < until {
         match rx.try_recv() {
-            Ok(ampd::library::Event::Scan { running: false, .. }) => {
+            Ok(ampd::library::Event::Scan(scan)) if !scan.running => {
                 ends += 1;
                 if ends == 2 {
                     // Long enough for a third to show up.
