@@ -10,6 +10,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::json;
@@ -29,6 +30,10 @@ const CHUNK: usize = 32 * 1024;
 const STALLED: Duration = Duration::from_secs(30);
 
 pub async fn serve(listener: TcpListener, lib: Arc<Library>) -> std::io::Result<()> {
+    // The end of a list would wait for the client's acknowledgement.
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     axum::serve(listener, router(lib)).await
 }
 

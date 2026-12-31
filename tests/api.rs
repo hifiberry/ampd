@@ -54,6 +54,20 @@ fn names(v: &Value) -> Vec<&str> {
     v.as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect()
 }
 
+/// With Nagle's algorithm the end of a list waits for the client's delayed
+/// acknowledgement, 40 ms on Linux, once a connection is used again.
+#[test]
+fn a_list_does_not_wait_for_an_acknowledgement() {
+    let (_m, s) = two_albums();
+    let mut times: Vec<_> = (0..15).map(|_| {
+        let start = std::time::Instant::now();
+        s.get("/albums");
+        start.elapsed()
+    }).collect();
+    times.sort();
+    assert!(times[7] < std::time::Duration::from_millis(30), "{times:?}");
+}
+
 #[test]
 fn the_library_is_browsed_from_artist_to_track() {
     let (_m, s) = two_albums();
