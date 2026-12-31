@@ -80,6 +80,10 @@ end.
 - A scan looks through all folders (`folder` is the one it is in) and at the
   same time reads the tags of the new and changed files: `read` of `to_read`.
   `counted` is true once all folders are done and the numbers are final.
+- A new song is in the library as soon as its file is found. Until its tags are
+  read, artist, album, title, track and year are what the names of the file and
+  its folders say. The first scan lists all songs like this before it reads any
+  tags. An album whose tags differ from its folder gets another id with them.
 - `percent` is about all files, `remaining_s` follows the pace of the last five
   minutes. Both are null while they cannot be known: the total is only known
   once `counted`, or from the last complete scan.

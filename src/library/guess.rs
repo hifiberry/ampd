@@ -56,8 +56,8 @@ fn number(text: &str) -> (Option<u32>, &str) {
     }
 }
 
-/// "[1976] Name", "(1976) Name" and "1976 - Name", without a number that a
-/// download put in brackets at the end.
+/// "[1976] Name", "(1976) Name" and "1976 - Name", without the number
+/// and the mark that downloads have at the end.
 fn year(album: &str) -> (Option<String>, &str) {
     let is_year = |y: &str| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()) && (y.starts_with("19") || y.starts_with("20"));
     let bracketed = |open, close| album.strip_prefix(open).and_then(|a: &str| a.split_once(close));
@@ -67,9 +67,11 @@ fn year(album: &str) -> (Option<String>, &str) {
         _ => (None, album.trim()),
     };
     let short = name.strip_suffix(']').and_then(|n| n.rsplit_once('['))
-        .filter(|(n, id)| !n.trim().is_empty() && id.len() > 4 && id.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|(n, id)| !n.trim().is_empty() && id.len() >= 4 && !is_year(id) && id.bytes().all(|b| b.is_ascii_digit()))
         .map(|(n, _)| n.trim());
-    (date, short.unwrap_or(name))
+    let name = short.unwrap_or(name);
+    // Tags have this mark elsewhere, if at all.
+    (date, name.strip_suffix("(Explicit)").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(name))
 }
 
 #[cfg(test)]
@@ -93,6 +95,8 @@ mod tests {
         assert_eq!(all("ABBA/Gold/CD 2/03. SOS.mp3", ""), is("ABBA", "Gold", "SOS", Some(3), Some(2), "-"));
         assert_eq!(all("rock/ABBA/1992 - Gold/01 SOS.mp3", ""), is("ABBA", "Gold", "SOS", Some(1), None, "1992"));
         assert_eq!(all("nas/Nena - Live/99 Red Balloons.ogg", "nas"), is("Nena", "Live", "99 Red Balloons", None, None, "-"));
+        assert_eq!(all("a/Hits (Live) (Explicit) [4295]/x.mp3", "").1, "Hits (Live)");
+        assert_eq!(all("a/Hits [1999]/x.mp3", "").1, "Hits [1999]");
         assert_eq!(all("ABBA/SOS.mp3", ""), is("ABBA", "-", "SOS", None, None, "-"));
         assert_eq!(all("nas/SOS.mp3", "nas"), is("-", "-", "SOS", None, None, "-"));
         assert_eq!(all("a/1984/1999.flac", ""), is("a", "1984", "1999", None, None, "-"));
