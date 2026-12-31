@@ -141,6 +141,12 @@ impl Library {
         })
     }
 
+    /// How many albums are not named by any song.
+    pub fn unknown_albums(&self) -> Result<u64> {
+        let sql = "SELECT count(*) FROM album WHERE sort = ? AND name = ?";
+        self.read(|conn| Ok(conn.query_row(sql, [&text::fold(db::UNKNOWN), db::UNKNOWN], |r| r.get::<_, i64>(0))? as u64))
+    }
+
     /// Only the version, for answering "has anything changed" cheaply.
     pub fn version(&self) -> Result<String> {
         self.read(|conn| Ok(db::tokens(conn)?.0))
@@ -188,17 +194,28 @@ impl Library {
         Ok(Some(AlbumDetail { album, tracks }))
     }
 
+    /// Without biographies: those of ten thousand artists are megabytes.
     pub fn each_artist(&self, q: &ArtistQuery, each: &mut dyn FnMut(Artist) -> bool) -> Result<()> {
         let mut sql = Sql::new(ARTIST);
         if let Some(name) = &q.name {
             sql.filter("a.name = ?", [Value::Text(name.clone())]);
+        }
+        if let Some(mbid) = &q.mbid {
+            sql.filter("EXISTS(SELECT 1 FROM json_each(i.meta, '$.mbid') WHERE value = ?)", [Value::Text(mbid.clone())]);
         }
         sql.genres("i.meta, '$.genres'", &q.genres);
         if let Some(t) = &q.text {
             sql.filter("a.sort LIKE ? ESCAPE '\\'", [Value::Text(like(t))]);
         }
         sql.finish("a.sort, a.name", &q.page);
-        self.read(|conn| sql.run(conn, artist, each))
+        let brief = |r: &Row| {
+            let mut artist = artist(r)?;
+            if let Some(meta) = &mut artist.metadata {
+                (meta.biography, meta.biography_source) = (None, None);
+            }
+            Ok(artist)
+        };
+        self.read(|conn| sql.run(conn, brief, each))
     }
 
     pub fn artists(&self, q: &ArtistQuery) -> Result<Vec<Artist>> {

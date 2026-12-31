@@ -3,3 +3,4 @@ packaging/ampd-reconcile usr/libexec
 packaging/mpd.conf usr/share/ampd
 packaging/mpd.json etc/audiocontrol/players.d
 packaging/ampd.service etc/avahi/services
+packaging/features.d/ampd.json usr/share/hifiberry/features.d

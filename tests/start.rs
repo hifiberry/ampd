@@ -36,7 +36,7 @@ fn shares_are_linked_and_the_users_files_are_left_alone() {
         String::from_utf8(out.stdout).unwrap()
     };
     let config = home.join("etc/mpd.conf");
-    assert!(run(&[]).ends_with(&format!("<--config><{}><--mixer><hw:1><Digital Volume>", config.display())));
+    assert!(run(&[]).ends_with(&format!("<--player-config></etc/audiocontrol/players.d/mpd.json><--config><{}><--mixer><hw:1><Digital Volume>", config.display())));
     assert_eq!(std::fs::read_link(music.join("nas one")).unwrap(), shares.join("nas one"));
     assert!(music.join("mine/a.flac").is_file(), "a folder of the same name is never replaced");
     assert_eq!(std::fs::read_dir(music.join("mine")).unwrap().count(), 1, "nor gets anything put into it");

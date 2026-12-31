@@ -107,6 +107,7 @@ fn open_writer(path: &Path) -> rusqlite::Result<Option<Connection>> {
     } else if version != SCHEMA_VERSION {
         return Ok(None);
     }
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS setting(name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")?;
     Ok(Some(conn))
 }
 
@@ -131,6 +132,30 @@ pub fn bump(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute("UPDATE meta SET version = version + 1", []).map(drop)
 }
 
+/// Split the album artists again if that was last done with other separators.
+pub fn use_separators(conn: &mut Connection, separators: &[String]) -> rusqlite::Result<()> {
+    let wanted = json(separators);
+    let tx = conn.transaction()?;
+    let used: Option<String> =
+        tx.query_row("SELECT value FROM setting WHERE name = 'separators'", [], |r| r.get(0)).optional()?;
+    if used.as_ref() == Some(&wanted) {
+        return Ok(());
+    }
+    let albums: Vec<i64> = tx.prepare("SELECT id FROM album")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for id in &albums {
+        refresh_album(&tx, *id, separators)?;
+    }
+    if !albums.is_empty() {
+        drop_unused_artists(&tx)?;
+        bump(&tx)?;
+    }
+    tx.execute("INSERT OR REPLACE INTO setting VALUES('separators', ?)", [wanted])?;
+    tx.commit()
+}
+
+/// The album of the songs that name none.
+pub const UNKNOWN: &str = "Unknown Album";
+
 pub const VARIOUS: &str = "Various Artists";
 
 /// Build an album's row again from its songs and what clients sent about it,
@@ -149,7 +174,7 @@ pub fn refresh_album(conn: &Connection, id: i64, separators: &[String]) -> rusql
         let mut rows = stmt.query([id])?;
         while let Some(r) = rows.next()? {
             if name.is_none() {
-                name = r.get::<_, Option<String>>(1)?;
+                name = Some(r.get::<_, Option<String>>(1)?.unwrap_or_else(|| UNKNOWN.to_string()));
                 let path: String = r.get(0)?;
                 folder = super::text::album_folder(dir_of(&path)).to_string();
             }
@@ -179,6 +204,7 @@ pub fn refresh_album(conn: &Connection, id: i64, separators: &[String]) -> rusql
         None if performers.len() == 1 => performers.first().map(|p| unpack(p)).unwrap_or_default(),
         None => vec![VARIOUS.to_string()],
     };
+    let values = if values.is_empty() { vec!["Unknown Artist".to_string()] } else { values };
     let raw = values.join("; ");
     let claimed: Option<String> = conn
         .prepare_cached("SELECT parts FROM artist_split WHERE name = ?")?

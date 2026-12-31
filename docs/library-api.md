@@ -11,7 +11,7 @@ Ask for what you need when you need it. There is no reason to keep a copy.
 | `GET /library` | counts, `scanning`, `version`, `generation` |
 | `GET /albums` | `{"version", "albums": [...]}`, by name, without tracks |
 | `GET /albums/{id}` | the album with its `tracks` in playing order |
-| `GET /artists`, `GET /artists/{id}` | album artists with `album_count` and `metadata` |
+| `GET /artists`, `GET /artists/{id}` | album artists with `album_count` and `metadata`; the biography only with one artist |
 | `GET /tracks`, `GET /tracks/{id}` | songs, by path |
 | `GET /genres` | genres with the number of albums |
 | `GET /albums/{id}/cover`, `GET /tracks/{id}/cover` | the image; 404 if there is none |
@@ -26,7 +26,7 @@ All that are given have to match. An unknown parameter is an error (400).
 | List | Parameters |
 |---|---|
 | `/albums` | `artist` (id), `artist_name`, `name` (both exact), `genre`, `text` |
-| `/artists` | `name` (exact), `genre` (of the looked-up details), `text` |
+| `/artists` | `name` (exact), `mbid`, `genre` (of the looked-up details), `text` |
 | `/tracks` | `album` (id), `path`, `text` |
 | all | `offset`, `limit` |
 
@@ -37,7 +37,9 @@ word is the start of a word in title, artist or album.
 ## Ids
 
 Ids are strings and stay the same across rescans and new databases: an artist's
-comes from the name, an album's from album artist, name and folder. The id of a
+comes from the name, an album's from album artist, name and folder. Songs that
+name no album are in one called "Unknown Album" per artist and folder; their
+own `album` stays null. The id of a
 track is only good until the database is rebuilt; its `path` is the lasting name.
 
 ## Has anything changed?

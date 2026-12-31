@@ -459,7 +459,10 @@ fn a_database_damaged_inside_is_rebuilt_at_the_next_start() {
     let db = m.tmp.path().join("library.db");
     rusqlite::Connection::open(&db).unwrap().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
     let mut bytes = std::fs::read(&db).unwrap();
-    bytes[8192..].fill(0xAA);
+    // What is read at the start stays whole; damage there is dealt with there.
+    let read_first = |page: &[u8]| page.windows(12).any(|w| w == b"separators[\"");
+    let damaged = bytes[8192..].chunks_mut(4096).filter(|page| !read_first(page)).map(|page| page.fill(0xAA)).count();
+    assert_eq!(damaged, bytes.len() / 4096 - 3);
     std::fs::write(&db, bytes).unwrap();
     let lib = m.open();
     assert!(lib.scan().is_err());
@@ -468,6 +471,13 @@ fn a_database_damaged_inside_is_rebuilt_at_the_next_start() {
     let lib = m.scanned();
     assert!(!lib.is_damaged());
     assert_eq!(lib.status().unwrap().tracks, 60);
+    drop(lib);
+
+    rusqlite::Connection::open(&db).unwrap().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    let mut bytes = std::fs::read(&db).unwrap();
+    bytes[8192..].fill(0xAA);
+    std::fs::write(&db, bytes).unwrap();
+    assert_eq!(m.scanned().status().unwrap().tracks, 60);
 }
 
 /// Running out of stack would end the program, and again at the next scan.
@@ -488,4 +498,55 @@ fn a_deeply_nested_file_does_not_stop_the_scan() {
     }
     m.track("a/1.flac", "Good", "X", "t", 1);
     assert_eq!(m.scanned().status().unwrap().tracks, 7);
+}
+
+#[test]
+fn songs_without_an_album_are_still_found_through_one() {
+    let m = Music::new();
+    m.song("loose/a.flac", &[(ItemKey::TrackTitle, "a"), (ItemKey::TrackArtist, "Ann")]);
+    m.song("loose/b.flac", &[(ItemKey::TrackTitle, "b"), (ItemKey::TrackArtist, "Bob")]);
+    m.song("loose/c.flac", &[(ItemKey::TrackTitle, "c"), (ItemKey::TrackArtist, "Bob")]);
+    fs::write(m.dir().join("loose/bad.flac"), b"fLaC garbage").unwrap();
+    let lib = m.scanned();
+    let albums = all_albums(&lib);
+    let mut seen: Vec<_> = albums.iter().map(|a| (a.name.as_str(), a.artists[0].as_str(), a.track_count)).collect();
+    seen.sort();
+    assert_eq!(seen, [("Unknown Album", "Ann", 1), ("Unknown Album", "Bob", 2), ("Unknown Album", "Unknown Artist", 1)]);
+    // The songs do not claim a tag they do not have.
+    assert!(lib.tracks(&TrackQuery::default()).unwrap().iter().all(|t| t.album.is_none()));
+}
+
+#[test]
+fn other_separators_split_the_artists_again_without_a_scan() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "Simon & Garfunkel", "t", 1);
+    let before = m.scanned().status().unwrap();
+    let config = || Config {
+        separators: vec![",".into()],
+        ..Config::new(m.dir(), m.tmp.path().join("library.db"))
+    };
+    let lib = Library::open(config()).unwrap();
+    assert_eq!(artist_names(&lib), ["Simon & Garfunkel"]);
+    let after = lib.status().unwrap();
+    assert_ne!(before.version, after.version);
+    assert_eq!(before.generation, after.generation);
+    drop(lib);
+    assert_eq!(Library::open(config()).unwrap().status().unwrap().version, after.version, "only once");
+}
+
+/// A list of ten thousand artists with their biographies is megabytes.
+#[test]
+fn an_artist_has_its_biography_and_a_list_of_artists_does_not() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "A", "t", 1);
+    m.track("2/1.flac", "Two", "B", "t", 1);
+    let lib = m.scanned();
+    let a = ArtistSummary { biography: Some("bio".into()), mbid: vec!["m1".into()], ..summary("A") };
+    lib.apply(&EnrichmentBatch { artists: vec![a], ..Default::default() }).unwrap();
+    let found = lib.artists(&ArtistQuery { mbid: Some("m1".into()), ..Default::default() }).unwrap();
+    assert_eq!(found.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["A"]);
+    let meta = found[0].metadata.as_ref().unwrap();
+    assert_eq!((meta.mbid.len(), meta.biography.as_ref()), (1, None));
+    let whole = lib.artist(found[0].id).unwrap().unwrap();
+    assert_eq!(whole.metadata.unwrap().biography.as_deref(), Some("bio"));
 }

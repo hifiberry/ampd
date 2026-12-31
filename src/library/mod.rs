@@ -82,7 +82,16 @@ fn unix(time: std::time::SystemTime) -> u64 {
 impl Library {
     pub fn open(config: Config) -> Result<Library> {
         let changed = std::fs::metadata(&config.db).ok().and_then(|m| m.modified().ok());
-        let writer = db::open_or_rebuild(&config.db)?;
+        let mut writer = db::open_or_rebuild(&config.db)?;
+        match db::use_separators(&mut writer, &config.separators) {
+            Err(e) if db::is_damage(&e) => {
+                drop(writer);
+                db::mark_damaged(&config.db);
+                writer = db::open_or_rebuild(&config.db)?;
+                db::use_separators(&mut writer, &config.separators)?;
+            }
+            result => result?,
+        }
         Ok(Library {
             config,
             writer: Mutex::new(writer),

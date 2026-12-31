@@ -238,6 +238,7 @@ async fn artists(State(lib): Lib, RawQuery(query): RawQuery, headers: HeaderMap)
     parse(query, &mut page, |key, value| {
         match key {
             "name" => q.name = Some(value),
+            "mbid" => q.mbid = Some(value),
             "genre" => q.genres.push(value),
             "text" => q.text = Some(value),
             _ => return Ok(false),

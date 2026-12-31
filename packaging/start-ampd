@@ -53,4 +53,4 @@ if command -v config-soundcard >/dev/null; then
         [ -n "$card" ] && [ -n "$control" ] && options=(--mixer "hw:$card" "$control")
 fi
 echo "mixer: ${options[*]:-as configured}"
-exec "${AMPD:-/usr/bin/ampd}" --config "$config" ${options[@]+"${options[@]}"}
+exec "${AMPD:-/usr/bin/ampd}" --player-config /etc/audiocontrol/players.d/mpd.json --config "$config" ${options[@]+"${options[@]}"}
