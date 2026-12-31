@@ -208,6 +208,7 @@ impl Server {
                         }
                         "update"
                     }
+                    Ok(Event::Checked) => "database",
                     Ok(Event::Changed { .. }) => {
                         found |= scanning;
                         continue;

@@ -3,7 +3,7 @@
 use super::split::split;
 use super::text::{fold, pack, stable_id, unpack};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -107,7 +107,8 @@ fn open_writer(path: &Path) -> rusqlite::Result<Option<Connection>> {
     } else if version != SCHEMA_VERSION {
         return Ok(None);
     }
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS setting(name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID")?;
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS setting(name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS folder(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL) WITHOUT ROWID;")?;
     Ok(Some(conn))
 }
 
@@ -157,6 +158,47 @@ pub fn use_separators(conn: &mut Connection, separators: &[String]) -> rusqlite:
 pub fn known_files(conn: &Connection) -> rusqlite::Result<Option<u64>> {
     conn.query_row("SELECT CAST(value AS INTEGER) FROM setting WHERE name = 'files'", [], |r| r.get::<_, i64>(0))
         .optional().map(|n| n.map(|n| n as u64))
+}
+
+/// The folders that need no look inside while their time stays the same. What
+/// counts as music may differ in another version, so it looks at all of them.
+pub fn known_folders(conn: &Connection) -> rusqlite::Result<HashMap<String, i64>> {
+    let by: Option<String> = conn.query_row("SELECT value FROM setting WHERE name = 'folders_by'", [], |r| r.get(0)).optional()?;
+    if by.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+        return Ok(HashMap::new());
+    }
+    // A song that is only listed yet, or could not be read.
+    let unread: HashSet<String> = conn.prepare("SELECT path FROM song WHERE size = -1")?
+        .query_map([], |r| Ok(dir_of(r.get_ref(0)?.as_str()?).to_string()))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut known: HashMap<String, i64> = conn.prepare("SELECT path, mtime FROM folder")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    known.retain(|path, _| !unread.contains(path));
+    Ok(known)
+}
+
+pub fn set_known_folders(conn: &Connection, folders: &HashMap<String, i64>) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM folder", [])?;
+    let mut add = conn.prepare("INSERT INTO folder VALUES(?, ?)")?;
+    for folder in folders {
+        add.execute(folder)?;
+    }
+    conn.execute("INSERT OR REPLACE INTO setting VALUES('folders_by', ?)", [env!("CARGO_PKG_VERSION")]).map(drop)
+}
+
+/// When a scan last looked into every folder, in seconds since 1970.
+pub fn checked(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    conn.query_row("SELECT CAST(value AS INTEGER) FROM setting WHERE name = 'checked'", [], |r| r.get::<_, i64>(0))
+        .optional().map(|n| n.map(|n| n as u64))
+}
+
+pub fn set_checked(conn: &Connection, when: u64) -> rusqlite::Result<()> {
+    conn.execute("INSERT OR REPLACE INTO setting VALUES('checked', ?)", [when.to_string()]).map(drop)
+}
+
+/// Have every folder looked into, also if ampd is started again before.
+pub fn forget_checked(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM setting WHERE name = 'checked'", []).map(drop)
 }
 
 pub fn set_known_files(conn: &Connection, files: u64) -> rusqlite::Result<()> {

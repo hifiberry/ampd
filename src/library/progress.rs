@@ -47,6 +47,12 @@ impl Progress {
         self.sample(now);
     }
 
+    /// The files of a folder that did not change.
+    pub fn passed(&mut self, now: Instant, files: usize) {
+        self.found += files as u64;
+        self.sample(now);
+    }
+
     /// All folders are looked through.
     pub fn counted(&mut self, now: Instant) {
         self.counted = true;

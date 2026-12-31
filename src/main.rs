@@ -183,7 +183,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             clients.spawn(server.clone().serve(listener));
         }
         // What the last scan found is served while this one runs.
-        lib.request_scan();
+        lib.scan_at_start();
         let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
             result = ampd::api::serve(api, lib.clone()) => result?,

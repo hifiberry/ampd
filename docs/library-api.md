@@ -77,7 +77,16 @@ end.
 }
 ```
 
-- A scan looks through all folders (`folder` is the one it is in) and at the
+- A scan looks only into folders whose time has changed since the last one,
+  which adding, deleting and renaming files does. Then ampd checks all files,
+  for tags written without a change to the folder: after every requested scan,
+  and once a day after a start. The check is not reported here and ends when a
+  scan is requested. If it finds something, `changed` is sent as always, and
+  `checked` at its end. If it finds more than 500 files to read, a scan that is
+  reported takes its place.
+- Folders with files changed in the last ten minutes, with links, or on a FAT
+  disk are always looked into.
+- The first scan looks through all folders (`folder` is the one it is in) and at the
   same time reads the tags of the new and changed files: `read` of `to_read`.
   `counted` is true once all folders are done and the numbers are final.
 - A new song is in the library as soon as its file is found. Until its tags are
