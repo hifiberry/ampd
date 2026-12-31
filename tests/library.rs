@@ -390,9 +390,10 @@ fn a_running_scan_says_what_it_does_and_how_far_it_is() {
     }
     let lib = std::sync::Arc::new(m.open());
     m.track("slow.flac", "Gold", "ABBA", "Slow", 1);
-    let lock = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
-    // The writer has to wait, and with it the scan.
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // Storing the tags takes a second, for a look at what is reported.
+    rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap().execute_batch("CREATE TABLE junk(x);
+        CREATE TRIGGER slow AFTER UPDATE ON song WHEN new.path = 'slow.flac' BEGIN
+        INSERT INTO junk WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<4000000) SELECT max(x) FROM c; END;").unwrap();
     let scan = std::thread::spawn({ let lib = lib.clone(); move || lib.scan().unwrap() });
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let shown = loop {
@@ -406,7 +407,6 @@ fn a_running_scan_says_what_it_does_and_how_far_it_is() {
     let song = shown.song.unwrap();
     assert_eq!((song.artist.as_deref(), song.album.as_deref()), (Some("ABBA"), Some("Gold")));
     assert!(song.title.is_some() && song.path.ends_with(".flac"));
-    lock.execute_batch("ROLLBACK").unwrap();
     assert_eq!(scan.join().unwrap().added, 10);
     assert_eq!(lib.scan_progress().last.unwrap().report.added, 10);
     assert!(!m.tmp.path().join("library.db.scan").exists());
@@ -609,4 +609,68 @@ fn a_first_scan_lists_everything_by_name_before_it_reads_a_tag() {
     assert_eq!(artist_names(&lib), ["Tagged artist"], "nothing of the guess is left");
     assert!(all_albums(&lib).iter().all(|a| a.name == "Tagged"));
     assert_eq!(lib.scan().unwrap(), ScanReport::default());
+}
+
+/// Somebody installs the player first and connects the share later.
+#[test]
+fn a_share_added_later_is_listed_before_its_tags_are_read() {
+    let m = Music::new();
+    m.track("local/1.flac", "b", "a", "Tagged", 1);
+    let lib = m.scanned();
+    for i in 0..1500 {
+        m.track(&format!("nas/{i:04}/1.flac"), "b", "a", "Tagged", 1);
+    }
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    // Storing is slow, so that reading could overtake the listing.
+    db.execute_batch("CREATE TABLE log(title); CREATE TABLE junk(x);
+        CREATE TRIGGER a AFTER INSERT ON song BEGIN INSERT INTO log VALUES(new.title);
+        INSERT INTO junk WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<2000) SELECT max(x) FROM c; END;
+        CREATE TRIGGER b AFTER UPDATE ON song BEGIN INSERT INTO log VALUES(new.title); END;").unwrap();
+    lib.scan().unwrap();
+    let early: i64 = db.query_row("SELECT count(*) FROM log WHERE title = 'Tagged' AND rowid < (SELECT max(rowid) FROM log WHERE title <> 'Tagged')", [], |r| r.get(0)).unwrap();
+    assert!(early < 600, "{early} tags were read before all songs were listed");
+}
+
+#[test]
+fn the_end_of_the_listing_is_told_when_all_songs_are_stored() {
+    let m = Music::new();
+    for i in 0..1700 {
+        let dir = m.dir().join(format!("{:02}", i / 50));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{i}.wma")), "").unwrap();
+    }
+    let lib = m.open();
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    db.execute_batch("CREATE TABLE junk(x); CREATE TRIGGER slow AFTER INSERT ON song BEGIN
+        INSERT INTO junk WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<2000) SELECT max(x) FROM c; END;").unwrap();
+    std::thread::scope(|s| {
+        let scan = s.spawn(|| lib.scan().unwrap());
+        while !lib.scan_progress().counted && !scan.is_finished() {
+            std::thread::yield_now();
+        }
+        assert_eq!(lib.status().unwrap().tracks, 1700);
+    });
+}
+
+/// A share that is away for a moment has not lost its songs.
+#[test]
+fn a_share_that_flickers_during_a_scan_keeps_its_songs() {
+    let m = Music::new();
+    let (share, away) = (m.tmp.path().join("share"), m.tmp.path().join("away"));
+    fs::create_dir_all(share.join("d")).unwrap();
+    for i in 0..3000 {
+        fs::write(share.join(format!("d/{i}.wma")), "").unwrap();
+    }
+    std::os::unix::fs::symlink(&share, m.dir().join("nas")).unwrap();
+    let lib = m.scanned();
+    for i in 0..40u64 {
+        std::thread::scope(|s| {
+            let scan = s.spawn(|| lib.scan().unwrap());
+            std::thread::sleep(std::time::Duration::from_micros(500 + i * 100));
+            fs::rename(&share, &away).unwrap();
+            std::thread::sleep(std::time::Duration::from_micros(300));
+            fs::rename(&away, &share).unwrap();
+            assert_eq!(scan.join().unwrap().removed, 0);
+        });
+    }
 }

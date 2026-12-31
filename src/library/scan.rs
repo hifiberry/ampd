@@ -27,6 +27,9 @@ const TAG_READERS: usize = 4;
 /// Folders listed at the same time, and at most in advance in one folder.
 const LISTERS: usize = 8;
 const AHEAD: usize = 32;
+/// With as many new songs their tags wait until all are listed, as in the
+/// first scan: somebody connected a share.
+const MANY_NEW: usize = 500;
 const BATCH: usize = 500;
 const BATCH_TIME: Duration = Duration::from_secs(3);
 const LOG_EVERY: Duration = Duration::from_secs(60);
@@ -44,6 +47,8 @@ enum Found {
     Listed(File, Tags),
     /// None if it could not be read.
     Read(File, Option<Tags>),
+    /// All songs are listed.
+    End,
 }
 
 /// The files still to be read, in a file of their own: the walk is far ahead
@@ -76,6 +81,11 @@ impl ListWriter {
             return Ok(());
         }
         self.added.send(()).map_err(|_| ErrorKind::BrokenPipe.into())
+    }
+
+    /// From now on the readers get nothing until [`Self::release`].
+    fn hold(&mut self) {
+        self.held.get_or_insert(0);
     }
 
     fn release(&mut self) {
@@ -116,6 +126,8 @@ struct Walk<'a> {
     db: &'a Connection,
     jobs: ListWriter,
     results: SyncSender<std::io::Result<Found>>,
+    /// How many songs were new.
+    new: usize,
     seen: HashSet<i64>,
     /// Folders whose songs must be kept: we could not look inside.
     unavailable: Vec<String>,
@@ -142,31 +154,42 @@ fn hidden(name: &std::ffi::OsStr) -> bool {
 }
 
 impl Walk<'_> {
+    /// Gone from a folder that is still the one we are in?
+    fn is_deleted(&self, rel: &str) -> bool {
+        let gone = std::fs::metadata(self.root.join(rel)).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        let around = std::fs::metadata(self.root.join(db::dir_of(rel)));
+        gone && around.is_ok_and(|m| self.inside.last() == Some(&ahead::key(&m)))
+    }
+
     /// `around` is the device of the folder this one is in.
     fn folder(&mut self, rel: &str, meta: &Metadata, linked: bool, around: u64, listing: Option<Receiver<Listing>>) -> Result<()> {
-        let key = (meta.dev(), meta.ino());
-        if self.inside.contains(&key) {
+        if self.inside.contains(&ahead::key(meta)) {
             return Ok(());
         }
         self.lib.progress(|p| p.folder(rel));
         // The walk goes on in order, so nobody else waits for an answer.
-        let Listing { entries, there } = match listing.map(|l| l.recv()) {
-            Some(Ok(listing)) => listing,
-            _ => ahead::list(&self.root.join(rel), meta),
-        };
-        let entries = match entries {
-            Ok(e) => e,
-            Err(e) => {
-                log::warn!("cannot read {rel}: {e}");
-                self.unavailable.push(rel.to_string());
+        let listing = listing.and_then(|l| l.recv().ok()).unwrap_or_else(|| ahead::list(&self.root.join(rel)));
+        let there = listing.there;
+        let (now, entries) = match (listing.meta, listing.entries) {
+            (Ok(now), Ok(entries)) => (now, entries),
+            (_, Err(e)) | (Err(e), _) => {
+                if e.kind() != ErrorKind::NotFound || linked || !self.is_deleted(rel) {
+                    log::warn!("cannot read {rel}: {e}");
+                    self.unavailable.push(rel.to_string());
+                }
                 return Ok(());
             }
         };
+        let key = ahead::key(&now);
+        if self.inside.contains(&key) {
+            return Ok(());
+        }
         // A network share is linked into the music folder, a disk may be
         // mounted there. Not mounted, the folder is empty.
-        let mounted = !linked && key.0 != around;
+        let left = entries.is_empty() && meta.dev() != around;
+        let mounted = !linked && (key.0 != around || left);
         let lost = !mounted && self.mounts.contains(rel);
-        if entries.is_empty() && (linked || lost || !there) {
+        if entries.is_empty() && (linked || lost || !there || key != ahead::key(meta)) || (!there && !entries.is_empty()) {
             self.unavailable.push(rel.to_string());
         }
         if mounted || (lost && entries.is_empty()) {
@@ -177,8 +200,8 @@ impl Walk<'_> {
         }
         self.inside.push(key);
         let mut folders: VecDeque<_> = entries.iter().enumerate()
-            .filter(|(_, e)| !hidden(&e.name))
-            .filter_map(|(i, e)| e.meta.as_ref().ok().filter(|m| m.is_dir()).map(|m| (i, self.root.join(rel).join(&e.name), m.clone())))
+            .filter(|(_, e)| !hidden(&e.name) && e.name.to_str().is_some())
+            .filter_map(|(i, e)| e.meta.as_ref().ok().filter(|m| m.is_dir()).map(|_| (i, self.root.join(rel).join(&e.name))))
             .collect();
         let mut asked = VecDeque::new();
         for (i, entry) in entries.into_iter().enumerate() {
@@ -196,7 +219,7 @@ impl Walk<'_> {
                     // would have all of its files in memory.
                     if asked.is_empty() {
                         let next: Vec<_> = folders.drain(..folders.len().min(AHEAD)).collect();
-                        let (numbers, next): (Vec<_>, Vec<_>) = next.into_iter().map(|(i, path, m)| (i, (path, m))).unzip();
+                        let (numbers, next): (Vec<_>, Vec<_>) = next.into_iter().unzip();
                         asked = numbers.into_iter().zip(self.ahead.ask(next)).collect();
                     }
                     let listing = asked.pop_front().filter(|(number, _)| *number == i).map(|(_, l)| l);
@@ -204,13 +227,8 @@ impl Walk<'_> {
                 }
                 Ok(m) if m.is_file() => self.file(path, &m)?,
                 Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound && !entry.linked => {
-                    // Deleted just now, or everything around it is gone.
-                    if !there {
-                        self.unavailable.push(rel.to_string());
-                        break;
-                    }
-                }
+                // Deleted just now; if the folder is gone, all of it is kept.
+                Err(e) if e.kind() == ErrorKind::NotFound && !entry.linked => {}
                 Err(_) => self.unavailable.push(path),
             }
         }
@@ -242,6 +260,12 @@ impl Walk<'_> {
             let guess = guess::guess(&file.path, base);
             self.results.send(Ok(Found::Listed(file.clone(), guess))).map_err(|_| std::io::Error::from(ErrorKind::BrokenPipe))?;
         }
+        if new {
+            self.new += 1;
+            if self.new == MANY_NEW {
+                self.jobs.hold();
+            }
+        }
         // The readers stop before the walk only when the writer failed, which
         // has the error. This one just ends the walk.
         Ok(self.jobs.add(&file)?)
@@ -257,6 +281,7 @@ fn store(conn: &Connection, found: &Found) -> rusqlite::Result<Option<Stored>> {
     let (f, t, unread) = match found {
         Found::Listed(f, guess) => (f, Some(guess), true),
         Found::Read(f, tags) => (f, tags.as_ref(), tags.is_none()),
+        Found::End => return Ok(None),
     };
     let nameless = t.is_none();
     let size = if unread { -1 } else { f.size };
@@ -375,7 +400,7 @@ impl Library {
         let around = std::fs::canonicalize(root)?.parent().and_then(|p| std::fs::metadata(p).ok()).map_or(root_meta.dev(), |m| m.dev());
 
         let mounts = reader.prepare("SELECT path FROM mount")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        let (jobs, job_queue) = list(&self.config.db, known.is_none())?;
+        let (jobs, job_queue) = list(&self.config.db, known.unwrap_or(0) == 0)?;
         let (results, result_queue) = sync_channel::<std::io::Result<Found>>(256);
         // Shared by the readers alone: once they are gone, so is the list, and
         // a walk that still adds to it ends.
@@ -387,11 +412,12 @@ impl Library {
             let listed = results.clone();
             let walk = s.spawn(move || {
                 let mut w = Walk {
-                    lib: self, root, db: &reader, jobs, results: listed, ahead, bases: vec![], seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
+                    lib: self, root, db: &reader, jobs, results: listed, new: 0, ahead, bases: vec![], seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
                 };
                 w.folder("", &root_meta, linked, around, None)?;
+                // If nobody listens, the writer failed and has the error.
+                let _ = w.results.send(Ok(Found::End));
                 w.jobs.release();
-                self.progress(|p| p.counted(Instant::now()));
                 Ok::<_, Error>((w.seen, w.unavailable, w.mounted))
             });
             for _ in 0..TAG_READERS {
@@ -417,17 +443,28 @@ impl Library {
             let mut new_ids = HashSet::new();
             let mut open = true;
             let mut told = Instant::now();
+            let mut shown: Option<Instant> = None;
             while open {
-                self.emit(Event::Scan(Box::new(self.scan_progress())));
+                if shown.is_none_or(|at| at.elapsed() >= BATCH_TIME) {
+                    shown = Some(Instant::now());
+                    self.emit(Event::Scan(Box::new(self.scan_progress())));
+                }
                 if told.elapsed() >= LOG_EVERY {
                     told = Instant::now();
                     log::info!("{}", self.scan_progress());
                 }
                 let mut batch = Vec::new();
+                let mut listed = false;
                 let until = Instant::now() + BATCH_TIME;
                 while batch.len() < BATCH {
                     match result_queue.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                        Ok(r) => batch.push(r?),
+                        Ok(r) => match r? {
+                            Found::End => {
+                                listed = true;
+                                break;
+                            }
+                            found => batch.push(found),
+                        },
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => {
                             open = false;
@@ -435,20 +472,24 @@ impl Library {
                         }
                     }
                 }
-                if batch.is_empty() {
-                    continue;
-                }
-                self.write(|tx| {
-                    let mut albums = HashSet::new();
-                    for found in &batch {
-                        let Some((id, new, touched)) = store(tx, found)? else { continue };
-                        albums.extend(touched.into_iter().flatten());
-                        if new_ids.insert(id) {
-                            if new { report.added += 1 } else { report.updated += 1 }
+                if !batch.is_empty() {
+                    self.write(|tx| {
+                        let mut albums = HashSet::new();
+                        for found in &batch {
+                            let Some((id, new, touched)) = store(tx, found)? else { continue };
+                            albums.extend(touched.into_iter().flatten());
+                            if new_ids.insert(id) {
+                                if new { report.added += 1 } else { report.updated += 1 }
+                            }
                         }
-                    }
-                    self.refresh(tx, albums)
-                })?;
+                        self.refresh(tx, albums)
+                    })?;
+                }
+                if listed {
+                    // Whoever hears this can read all of them.
+                    self.progress(|p| p.counted(Instant::now()));
+                    shown = None;
+                }
             }
             let (mut seen, unavailable, mounted) = walk.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
             seen.extend(new_ids);
