@@ -365,6 +365,20 @@ fn a_cover_comes_from_the_folder_first_then_from_the_file() {
     assert!(lib.album_cover(id("None")).unwrap().is_none());
 }
 
+/// Clients remember that an album has no cover, so a drive that is away must
+/// not look like one.
+#[test]
+fn a_cover_that_cannot_be_looked_for_is_an_error() {
+    let m = Music::new();
+    m.track("1/1.flac", "One", "A", "t", 1);
+    let lib = m.scanned();
+    let (album, track) = (all_albums(&lib)[0].id, lib.tracks(&TrackQuery::default()).unwrap()[0].id);
+    assert!(lib.album_cover(album).unwrap().is_none() && lib.track_cover(track).unwrap().is_none());
+    fs::rename(m.dir().join("1"), m.dir().join("away")).unwrap();
+    assert!(lib.album_cover(album).is_err());
+    assert!(lib.track_cover(track).is_err());
+}
+
 #[test]
 fn a_scan_reports_progress_and_the_change() {
     let m = Music::new();
