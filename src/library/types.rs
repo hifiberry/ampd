@@ -163,6 +163,8 @@ pub enum Event {
     Changed { version: String, generation: String },
     /// Every few seconds while a scan runs, and when it ends.
     Scan(Box<ScanProgress>),
+    /// The check after a scan found something that the scan had not seen.
+    Checked,
 }
 
 /// What a scan does and how far it is. Without one, only `last` is filled.

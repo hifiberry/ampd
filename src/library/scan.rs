@@ -9,12 +9,12 @@
 //! known how much there is to do. Files are committed in batches, so songs show up while a long scan
 //! runs and an interrupted scan goes on where it stopped.
 
-use super::ahead::{self, Ahead, Listing};
+use super::ahead::{self, Ahead, Entry, Listing};
 use super::tags::{self, Tags};
 use super::text::{album_folder, pack, stable_id};
 use super::{db, guess, *};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
@@ -128,6 +128,18 @@ struct Walk<'a> {
     results: SyncSender<std::io::Result<Found>>,
     /// How many songs were new.
     new: usize,
+    check: bool,
+    /// Folders that need no look inside if their time is this one.
+    trusted: HashMap<String, i64>,
+    /// The same for the next scan. Only folders without others in them: the
+    /// time of a folder says nothing about what is further below.
+    folders: HashMap<String, i64>,
+    /// How many folders were passed over.
+    passed: usize,
+    /// By device, see `keeps_times`.
+    kept: HashMap<u64, bool>,
+    /// How many files must be read.
+    to_read: usize,
     seen: HashSet<i64>,
     /// Folders whose songs must be kept: we could not look inside.
     unavailable: Vec<String>,
@@ -144,6 +156,28 @@ struct Walk<'a> {
 
 fn mtime(m: &Metadata) -> i64 {
     m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec())
+}
+
+/// `mounts` is what /proc/self/mountinfo says. "fuseblk" may be exFAT as well.
+fn is_fat(mounts: &str, dev: u64) -> bool {
+    let (major, minor) = (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff), (dev & 0xff) | ((dev >> 12) & !0xff));
+    let device = format!("{major}:{minor}");
+    mounts.lines().any(|line| {
+        line.split(' ').nth(2) == Some(device.as_str())
+            && line.split_once(" - ").and_then(|(_, fs)| fs.split(' ').next()).is_some_and(|fs| ["vfat", "msdos", "exfat", "fuseblk"].contains(&fs))
+    })
+}
+
+fn is_under(path: &str, dir: &str) -> bool {
+    dir.is_empty() || path.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+/// Whether nothing has happened for a while. A file that is still being copied
+/// changes without a change to its folder, and two changes at almost the same
+/// time look like one.
+fn is_settled(mtime: i64) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
+    now.saturating_sub(mtime) > 600_000_000_000
 }
 
 /// The protocol and our tables are made of lines.
@@ -165,6 +199,9 @@ impl Walk<'_> {
     fn folder(&mut self, rel: &str, meta: &Metadata, linked: bool, around: u64, listing: Option<Receiver<Listing>>) -> Result<()> {
         if self.inside.contains(&ahead::key(meta)) {
             return Ok(());
+        }
+        if self.check && self.lib.interrupt.load(Ordering::SeqCst) {
+            return Err(Error::Interrupted);
         }
         self.lib.progress(|p| p.folder(rel));
         // The walk goes on in order, so nobody else waits for an answer.
@@ -199,8 +236,20 @@ impl Walk<'_> {
             self.bases.push(rel.to_string());
         }
         self.inside.push(key);
+        // A link can lead elsewhere tomorrow without a change here.
+        let simple = |e: &Entry| hidden(&e.name) || (!e.linked && e.meta.as_ref().is_ok_and(|m| !m.is_dir() && is_settled(mtime(m))));
+        if !linked && !mounted && !lost && there && self.keeps_times(key.0) && is_settled(mtime(&now)) && entries.iter().all(simple) {
+            self.folders.insert(rel.to_string(), mtime(&now));
+        }
+        // Another disk is always looked into: it may be another one today.
+        let unchanged: Vec<bool> = entries.iter().map(|e| {
+            let Some(name) = e.name.to_str().filter(|_| !self.trusted.is_empty() && !e.linked) else { return false };
+            let path = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
+            e.meta.as_ref().is_ok_and(|m| m.is_dir() && m.dev() == key.0 && self.trusted.get(&path) == Some(&mtime(m)))
+                && !self.mounts.contains(&path)
+        }).collect();
         let mut folders: VecDeque<_> = entries.iter().enumerate()
-            .filter(|(_, e)| !hidden(&e.name) && e.name.to_str().is_some())
+            .filter(|(i, e)| !unchanged[*i] && !hidden(&e.name) && e.name.to_str().is_some())
             .filter_map(|(i, e)| e.meta.as_ref().ok().filter(|m| m.is_dir()).map(|_| (i, self.root.join(rel).join(&e.name))))
             .collect();
         let mut asked = VecDeque::new();
@@ -214,6 +263,7 @@ impl Walk<'_> {
             };
             let path = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
             match entry.meta {
+                Ok(m) if unchanged[i] => self.pass(path, mtime(&m))?,
                 Ok(m) if m.is_dir() => {
                     // A few at a time, or a folder of ten thousand albums
                     // would have all of its files in memory.
@@ -239,6 +289,30 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Whether this disk changes the time of a folder with its files. Some
+    /// systems do not do that on FAT, and the disk may have been in one.
+    fn keeps_times(&mut self, dev: u64) -> bool {
+        *self.kept.entry(dev).or_insert_with(|| {
+            let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            !is_fat(&mounts, dev)
+        })
+    }
+
+    /// A folder with the same files as the last time.
+    fn pass(&mut self, path: String, mtime: i64) -> Result<()> {
+        let before = self.seen.len();
+        // From "path/" up to what follows it in the order of the index.
+        let mut songs = self.db.prepare_cached("SELECT id FROM song WHERE path > ?1 || '/' AND path < ?1 || '0'")?;
+        for id in songs.query_map([&path], |r| r.get(0))? {
+            self.seen.insert(id?);
+        }
+        let files = self.seen.len() - before;
+        self.lib.progress(|p| p.passed(Instant::now(), files));
+        self.folders.insert(path, mtime);
+        self.passed += 1;
+        Ok(())
+    }
+
     fn file(&mut self, path: String, meta: &Metadata) -> Result<()> {
         let Some(playable) = tags::music(Path::new(&path)) else { return Ok(()) };
         let file = File { mtime: mtime(meta), size: meta.size() as i64, playable, path };
@@ -255,6 +329,10 @@ impl Walk<'_> {
             }
         }
         self.lib.progress(|p| p.found(Instant::now(), true));
+        self.to_read += 1;
+        if self.check && self.to_read == MANY_NEW {
+            return Err(Error::Outgrown);
+        }
         if new {
             let base = self.bases.last().map_or("", |b| b.as_str());
             let guess = guess::guess(&file.path, base);
@@ -359,25 +437,47 @@ impl Drop for Running<'_> {
     fn drop(&mut self) {
         *self.0.progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.0.scanning.store(false, Ordering::SeqCst);
-        self.0.emit(Event::Scan(Box::new(self.0.scan_progress())));
+        if !self.0.checking.swap(false, Ordering::SeqCst) {
+            self.0.emit(Event::Scan(Box::new(self.0.scan_progress())));
+        }
     }
 }
 
 impl Library {
-    /// Look for new, changed and removed files. Blocks until done.
+    /// Look for new, changed and removed files in every folder. Blocks until
+    /// done.
     pub fn scan(&self) -> Result<ScanReport> {
+        self.run(Kind::Full).map(|(report, _)| report)
+    }
+
+    /// Look only into folders whose time has changed, which it does when files
+    /// are added, removed or renamed.
+    pub fn quick_scan(&self) -> Result<ScanReport> {
+        self.run(Kind::Quick).map(|(report, _)| report)
+    }
+
+    /// Also says how many folders were passed over.
+    pub(super) fn run(&self, kind: Kind) -> Result<(ScanReport, usize)> {
         if self.scanning.swap(true, Ordering::SeqCst) {
             return Err(Error::ScanRunning);
         }
+        let check = kind == Kind::Check;
+        self.checking.store(check, Ordering::SeqCst);
+        self.stored.store(false, Ordering::SeqCst);
         let _running = Running(self);
         let began = Instant::now();
-        let result = self.look(began);
-        *self.last_scan.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastScan {
-            finished: unix(std::time::SystemTime::now()),
-            took_s: began.elapsed().as_secs(),
-            error: result.as_ref().err().map(|e| e.to_string()),
-            report: result.as_ref().cloned().unwrap_or_default(),
-        });
+        let result = self.look(began, kind);
+        if !check {
+            *self.last_scan.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastScan {
+                finished: unix(std::time::SystemTime::now()),
+                took_s: began.elapsed().as_secs(),
+                error: result.as_ref().err().map(|e| e.to_string()),
+                report: result.as_ref().map(|(r, _)| r.clone()).unwrap_or_default(),
+            });
+        } else if self.stored.load(Ordering::SeqCst) {
+            // Also if it was broken off: the next scan does not see it again.
+            self.emit(Event::Checked);
+        }
         if let Err(Error::Db(e)) = &result && db::is_damage(e) {
             log::error!("the library is damaged and will be rebuilt at the next start");
             db::mark_damaged(&self.config.db);
@@ -386,12 +486,16 @@ impl Library {
         result
     }
 
-    fn look(&self, began: Instant) -> Result<ScanReport> {
+    fn look(&self, began: Instant, kind: Kind) -> Result<(ScanReport, usize)> {
+        let check = kind == Kind::Check;
         let reader = db::open_reader(&self.config.db)?;
         let known = db::known_files(&reader)?;
-        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(progress::Progress::new(began, unix(std::time::SystemTime::now()), known));
-        self.emit(Event::Scan(Box::new(self.scan_progress())));
+        let known_folders = db::known_folders(&reader)?;
+        if !check {
+            *self.progress.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(progress::Progress::new(began, unix(std::time::SystemTime::now()), known));
+            self.emit(Event::Scan(Box::new(self.scan_progress())));
+        }
         let root = self.config.music_dir.as_path();
         let root_meta = std::fs::metadata(root)?;
         std::fs::read_dir(root)?;
@@ -406,25 +510,32 @@ impl Library {
         // a walk that still adds to it ends.
         let job_queue = std::sync::Arc::new(Mutex::new(job_queue));
         let mut report = ScanReport::default();
+        // Folders with files whose tags could not be read now.
+        let mut unread = HashSet::new();
 
-        let (seen, unavailable, mounted) = std::thread::scope(|s| {
-            let ahead = Ahead::start(s, LISTERS);
+        let trusted = if kind == Kind::Quick { known_folders.clone() } else { HashMap::new() };
+        let walked = std::thread::scope(|s| {
+            // Nobody waits for the check, but somebody may listen to music.
+            let ahead = Ahead::start(s, if check { 2 } else { LISTERS });
             let listed = results.clone();
             let walk = s.spawn(move || {
                 let mut w = Walk {
-                    lib: self, root, db: &reader, jobs, results: listed, new: 0, ahead, bases: vec![], seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
+                    lib: self, root, db: &reader, jobs, results: listed, new: 0, check, trusted, folders: HashMap::new(), passed: 0, kept: HashMap::new(), to_read: 0, ahead, bases: vec![], seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
                 };
                 w.folder("", &root_meta, linked, around, None)?;
                 // If nobody listens, the writer failed and has the error.
                 let _ = w.results.send(Ok(Found::End));
                 w.jobs.release();
-                Ok::<_, Error>((w.seen, w.unavailable, w.mounted))
+                Ok::<_, Error>((w.seen, w.unavailable, w.mounted, w.folders, w.passed))
             });
             for _ in 0..TAG_READERS {
                 let (job_queue, results) = (job_queue.clone(), results.clone());
                 s.spawn(move || loop {
                     let job = job_queue.lock().unwrap_or_else(|e| e.into_inner()).next();
                     let Some(file) = job else { break };
+                    if check && self.interrupt.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let result = file.map(|file| {
                         self.progress(|p| p.begin(&file.path));
                         let tags = tags::read(&root.join(&file.path));
@@ -445,11 +556,11 @@ impl Library {
             let mut told = Instant::now();
             let mut shown: Option<Instant> = None;
             while open {
-                if shown.is_none_or(|at| at.elapsed() >= BATCH_TIME) {
+                if !check && shown.is_none_or(|at| at.elapsed() >= BATCH_TIME) {
                     shown = Some(Instant::now());
                     self.emit(Event::Scan(Box::new(self.scan_progress())));
                 }
-                if told.elapsed() >= LOG_EVERY {
+                if !check && told.elapsed() >= LOG_EVERY {
                     told = Instant::now();
                     log::info!("{}", self.scan_progress());
                 }
@@ -462,6 +573,10 @@ impl Library {
                             Found::End => {
                                 listed = true;
                                 break;
+                            }
+                            Found::Read(f, None) => {
+                                unread.insert(db::dir_of(&f.path).to_string());
+                                batch.push(Found::Read(f, None));
                             }
                             found => batch.push(found),
                         },
@@ -484,6 +599,7 @@ impl Library {
                         }
                         self.refresh(tx, albums)
                     })?;
+                    self.stored.store(true, Ordering::SeqCst);
                 }
                 if listed {
                     // Whoever hears this can read all of them.
@@ -491,11 +607,23 @@ impl Library {
                     shown = None;
                 }
             }
-            let (mut seen, unavailable, mounted) = walk.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+            let (mut seen, unavailable, mounted, folders, passed) = walk.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
             seen.extend(new_ids);
-            Ok::<_, Error>((seen, unavailable, mounted))
-        })?;
+            Ok::<_, Error>((seen, unavailable, mounted, folders, passed))
+        });
+        // The threads end one after the other, with an error or without.
+        if check && self.interrupt.load(Ordering::SeqCst) {
+            return Err(Error::Interrupted);
+        }
+        let (seen, unavailable, mounted, mut folders, passed) = walked?;
 
+        // A share that is away now has not changed, as far as we know.
+        for (path, mtime) in known_folders {
+            if unavailable.iter().any(|dir| is_under(&path, dir)) {
+                folders.entry(path).or_insert(mtime);
+            }
+        }
+        folders.retain(|path, _| !unread.contains(path));
         self.remove_missing(&seen, unavailable, &mut report)?;
         let mut writer = self.writer();
         let tx = writer.transaction()?;
@@ -503,14 +631,19 @@ impl Library {
         for path in &mounted {
             tx.execute("INSERT INTO mount VALUES(?)", [path])?;
         }
+        db::set_known_folders(&tx, &folders)?;
+        // Not if a share with songs was away.
+        if passed == 0 && report.unavailable.is_empty() {
+            db::set_checked(&tx, unix(std::time::SystemTime::now()))?;
+        }
         if let Some(files) = self.progress(|p| p.files()) {
             db::set_known_files(&tx, files)?;
         }
         tx.commit()?;
         drop(writer);
         self.updated.store(unix(std::time::SystemTime::now()), Ordering::Relaxed);
-        log::info!("scan finished: {report:?}");
-        Ok(report)
+        log::info!("{} finished after {} s, {passed} folders unchanged: {report:?}", if check { "check" } else { "scan" }, began.elapsed().as_secs());
+        Ok((report, passed))
     }
 
     fn remove_missing(&self, seen: &HashSet<i64>, unavailable: Vec<String>, report: &mut ScanReport) -> Result<()> {
@@ -525,8 +658,7 @@ impl Library {
                     continue;
                 }
                 let path = r.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
-                let under = |dir: &String| dir.is_empty() || path.strip_prefix(dir.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'));
-                match unavailable.iter().position(under) {
+                match unavailable.iter().position(|dir| is_under(path, dir)) {
                     Some(i) => kept[i] = true,
                     None => gone.push((id, r.get(2)?)),
                 }
@@ -541,6 +673,7 @@ impl Library {
                 }
                 self.refresh(tx, batch.iter().filter_map(|(_, album)| *album).collect())
             })?;
+            self.stored.store(true, Ordering::SeqCst);
         }
         report.removed = gone.len() as u64;
         report.unavailable = unavailable.into_iter().zip(kept).filter_map(|(dir, kept)| kept.then_some(dir)).collect();
@@ -569,5 +702,18 @@ impl Library {
             db::refresh_album(conn, id, &self.config.separators)?;
         }
         db::drop_unused_artists(conn).map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disks_with_fat_are_known_by_their_device() {
+        let mounts = "24 1 179:2 / / rw,noatime - ext4 /dev/mmcblk0p2 rw\n30 24 8:17 / /media/usb\\040disk rw shared:5 - exfat /dev/sdb1 rw\n31 24 0:44 / /mnt rw - cifs //nas/exfat rw\n";
+        let dev = |major: u64, minor: u64| (major << 8) | minor;
+        assert!(is_fat(mounts, dev(8, 17)));
+        assert!(!is_fat(mounts, dev(179, 2)) && !is_fat(mounts, dev(0, 44)) && !is_fat(mounts, dev(8, 1)));
     }
 }

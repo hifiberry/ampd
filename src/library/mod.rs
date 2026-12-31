@@ -38,6 +38,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("a scan is already running")]
     ScanRunning,
+    #[error("another scan was asked for")]
+    Interrupted,
+    #[error("the check found too much to be silent about")]
+    Outgrown,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -59,12 +63,28 @@ impl Config {
     }
 }
 
+/// What a scan looks into.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Full,
+    /// Only folders whose time has changed.
+    Quick,
+    /// Everything, after a quick scan. Nobody is told or waits for it.
+    Check,
+}
+
 pub struct Library {
     config: Config,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
     events: broadcast::Sender<Event>,
     scanning: AtomicBool,
+    /// The scan that runs is the check after another one, of which nobody is
+    /// told and which ends when it is in the way.
+    checking: AtomicBool,
+    interrupt: AtomicBool,
+    /// Whether the check has changed something.
+    stored: AtomicBool,
     damaged: AtomicBool,
     progress: Mutex<Option<progress::Progress>>,
     last_scan: Mutex<Option<LastScan>>,
@@ -78,7 +98,15 @@ pub struct Library {
 struct Requested {
     running: bool,
     again: bool,
+    /// Look into every folder afterwards, even if that was done today.
+    check: bool,
+    /// How many checks in a row were interrupted.
+    cut: u32,
 }
+
+/// A start looks into every folder only if that was not done for so long.
+const CHECK_AFTER_S: u64 = 24 * 3600;
+const MAX_CUT: u32 = 3;
 
 fn unix(time: std::time::SystemTime) -> u64 {
     time.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -103,6 +131,9 @@ impl Library {
             readers: Mutex::new(Vec::new()),
             events: broadcast::channel(64).0,
             scanning: AtomicBool::new(false),
+            checking: AtomicBool::new(false),
+            interrupt: AtomicBool::new(false),
+            stored: AtomicBool::new(false),
             damaged: AtomicBool::new(false),
             progress: Mutex::default(),
             last_scan: Mutex::default(),
@@ -116,7 +147,7 @@ impl Library {
     }
 
     pub fn is_scanning(&self) -> bool {
-        self.scanning.load(Ordering::SeqCst)
+        self.scanning.load(Ordering::SeqCst) && !self.checking.load(Ordering::SeqCst)
     }
 
     /// What the running scan does and how far it is, and how the last one went.
@@ -144,24 +175,69 @@ impl Library {
 
     /// Scan in the background. A request made while a scan runs starts one more
     /// when it ends: the change it is about may be in a folder already passed.
+    ///
+    /// The scan looks only into folders whose time has changed, which finds
+    /// new, deleted and renamed files. Programs that write tags into the file
+    /// as it is do not change the folder, so a check of all files follows.
     pub fn request_scan(self: &Arc<Self>) {
+        self.request(true);
+    }
+
+    /// The same, but with the check only once a day.
+    pub fn scan_at_start(self: &Arc<Self>) {
+        self.request(false);
+    }
+
+    fn request(self: &Arc<Self>, check: bool) {
         let lib = self.clone();
         let mut requested = self.requested.lock().unwrap_or_else(|e| e.into_inner());
+        requested.check |= check;
         if requested.running {
             requested.again = true;
+            self.interrupt.store(true, Ordering::SeqCst);
             return;
         }
         requested.running = true;
+        self.interrupt.store(false, Ordering::SeqCst);
         std::thread::spawn(move || loop {
-            if let Err(e) = lib.scan() {
-                log::error!("scan failed: {e}");
-            }
+            lib.scan_and_check();
             let mut requested = lib.requested.lock().unwrap_or_else(|e| e.into_inner());
             requested.running = std::mem::take(&mut requested.again);
+            lib.interrupt.store(false, Ordering::SeqCst);
             if !requested.running {
                 break;
             }
         });
+    }
+
+    fn scan_and_check(&self) {
+        let (asked, cut) = {
+            let mut requested = self.requested.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut requested.check), requested.cut)
+        };
+        if asked && let Err(e) = db::forget_checked(&self.writer()) {
+            log::error!("cannot ask for a check: {e}");
+        }
+        // Somebody who asks all the time would never get the check.
+        let kind = if cut < MAX_CUT { Kind::Quick } else { Kind::Full };
+        let result = self.run(kind).and_then(|(_, passed)| {
+            let now = unix(std::time::SystemTime::now());
+            let last = self.read(|conn| Ok(db::checked(conn)?))?;
+            // A clock that was wrong must not put it off for years.
+            let due = last.is_none_or(|last| last > now || now - last >= CHECK_AFTER_S);
+            // Nothing was passed over if the scan itself was the check.
+            if passed > 0 && due { self.run(Kind::Check).map(drop) } else { Ok(()) }
+        });
+        let result = match result {
+            Err(Error::Outgrown) => self.run(Kind::Full).map(drop),
+            result => result,
+        };
+        let interrupted = matches!(result, Err(Error::Interrupted));
+        if let Err(e) = result && !interrupted {
+            log::error!("scan failed: {e}");
+        }
+        let mut requested = self.requested.lock().unwrap_or_else(|e| e.into_inner());
+        requested.cut = if interrupted { requested.cut + 1 } else { 0 };
     }
 
     /// Everything that happens from now on. A receiver that falls behind is

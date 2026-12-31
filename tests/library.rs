@@ -674,3 +674,285 @@ fn a_share_that_flickers_during_a_scan_keeps_its_songs() {
         });
     }
 }
+
+/// As if nothing had been changed in this folder for an hour.
+fn settle(dir: &std::path::Path) {
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && let Ok(file) = fs::File::open(path) {
+            file.set_modified(hour_ago).unwrap();
+        }
+    }
+    fs::File::open(dir).unwrap().set_modified(hour_ago).unwrap();
+}
+
+/// `a/1/x.flac` and `a/2/x.flac`, scanned long after they were copied there.
+fn settled() -> (Music, ampd::library::Library) {
+    let m = Music::new();
+    for album in ["1", "2"] {
+        m.track(&format!("a/{album}/x.flac"), album, "a", "old", 1);
+        settle(&m.dir().join("a").join(album));
+    }
+    settle(&m.dir().join("a"));
+    let lib = m.scanned();
+    (m, lib)
+}
+
+fn titles(lib: &ampd::library::Library) -> Vec<String> {
+    let mut titles: Vec<_> = lib.tracks(&TrackQuery::default()).unwrap().into_iter().map(|t| format!("{} {}", t.path, t.title.unwrap_or_default())).collect();
+    titles.sort();
+    titles
+}
+
+/// Tags written into the file as it is, which leaves the folder's time alone.
+fn edit(m: &Music, path: &str, title: &str) {
+    let dir = m.dir().join(path).parent().unwrap().to_path_buf();
+    let time = fs::metadata(&dir).unwrap().modified().unwrap();
+    m.track(path, "1", "a", title, 1);
+    fs::File::open(&dir).unwrap().set_modified(time).unwrap();
+}
+
+#[test]
+fn a_quick_scan_finds_what_is_new_gone_or_renamed_without_looking_into_the_rest() {
+    let (m, lib) = settled();
+    assert_eq!(lib.quick_scan().unwrap(), ScanReport::default());
+    // It does not look into folders whose time is the same ...
+    edit(&m, "a/1/x.flac", "edited");
+    assert_eq!(lib.quick_scan().unwrap(), ScanReport::default());
+    // ... and finds everything in the others, also below one that is the same.
+    fs::rename(m.dir().join("a/2/x.flac"), m.dir().join("a/2/y.flac")).unwrap();
+    assert_eq!(lib.quick_scan().unwrap(), ScanReport { added: 1, removed: 1, ..Default::default() });
+    m.track("a/3/x.flac", "3", "a", "new", 1);
+    m.track("b/x.flac", "4", "b", "new", 1);
+    assert_eq!(lib.quick_scan().unwrap(), ScanReport { added: 2, ..Default::default() });
+    assert_eq!(titles(&lib), ["a/1/x.flac old", "a/2/y.flac old", "a/3/x.flac new", "b/x.flac new"]);
+    fs::remove_dir_all(m.dir().join("a/2")).unwrap();
+    assert_eq!(lib.quick_scan().unwrap(), ScanReport { removed: 1, ..Default::default() });
+    // The full scan looks at every file.
+    assert_eq!(lib.scan().unwrap(), ScanReport { updated: 1, ..Default::default() });
+    assert_eq!(titles(&lib)[0], "a/1/x.flac edited");
+}
+
+/// Two changes within the resolution of the time look like one.
+#[test]
+fn a_folder_that_changed_just_now_is_looked_into_again() {
+    let m = Music::new();
+    m.track("a/x.flac", "1", "a", "old", 1);
+    let lib = m.scanned();
+    edit(&m, "a/x.flac", "edited");
+    assert_eq!(lib.quick_scan().unwrap().updated, 1);
+}
+
+#[test]
+fn a_quick_scan_tries_files_again_that_could_not_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (m, lib) = settled();
+    let mode = |f: &str, mode| fs::set_permissions(m.dir().join(f), fs::Permissions::from_mode(mode)).unwrap();
+    // One we know and that has changed, and a new one.
+    m.track("a/1/x.flac", "1", "a", "edited", 1);
+    m.track("a/2/new.flac", "2", "a", "new", 1);
+    mode("a/1/x.flac", 0);
+    mode("a/2/new.flac", 0);
+    settle(&m.dir().join("a/1"));
+    fs::File::open(m.dir().join("a/1")).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1800)).unwrap();
+    settle(&m.dir().join("a/2"));
+    lib.quick_scan().unwrap();
+    assert_eq!(titles(&lib), ["a/1/x.flac old", "a/2/new.flac new", "a/2/x.flac old"]);
+    mode("a/1/x.flac", 0o644);
+    mode("a/2/new.flac", 0o644);
+    assert_eq!(lib.quick_scan().unwrap().updated, 2);
+    assert_eq!(titles(&lib)[0], "a/1/x.flac edited");
+    lib.forget_times().unwrap();
+    assert_eq!(lib.quick_scan().unwrap().updated, 3, "a rescan reads everything again");
+}
+
+#[test]
+fn a_share_that_was_away_is_still_known_when_it_is_back() {
+    let m = Music::new();
+    let (share, away) = (m.tmp.path().join("share"), m.tmp.path().join("away"));
+    fs::create_dir(&share).unwrap();
+    std::os::unix::fs::symlink(&share, m.dir().join("nas")).unwrap();
+    m.track("nas/a/1/x.flac", "1", "a", "old", 1);
+    settle(&share.join("a/1"));
+    let lib = m.scanned();
+    fs::rename(&share, &away).unwrap();
+    let report = lib.quick_scan().unwrap();
+    assert_eq!((report.removed, report.unavailable), (0, vec!["nas".to_string()]));
+    fs::rename(&away, &share).unwrap();
+    edit(&m, "nas/a/1/x.flac", "edited");
+    assert_eq!(lib.quick_scan().unwrap(), ScanReport::default(), "it is not looked into again");
+    assert_eq!(titles(&lib), ["nas/a/1/x.flac old"]);
+}
+
+/// Wait for the event `done` accepts; panics after ten seconds.
+fn wait_for(rx: &mut tokio::sync::broadcast::Receiver<Event>, done: impl Fn(&Event) -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match rx.try_recv() {
+            Ok(e) if done(&e) => return,
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(2)),
+        }
+        assert!(std::time::Instant::now() < until, "nothing came");
+    }
+}
+
+#[test]
+fn an_update_checks_all_files_after_the_quick_scan_and_a_start_only_once_a_day() {
+    let (m, lib) = settled();
+    let lib = std::sync::Arc::new(lib);
+    edit(&m, "a/1/x.flac", "edited");
+    let mut rx = lib.subscribe();
+    lib.scan_at_start();
+    wait_for(&mut rx, |e| matches!(e, Event::Scan(s) if !s.running));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(titles(&lib)[0], "a/1/x.flac old", "all files were looked at today");
+    lib.request_scan();
+    wait_for(&mut rx, |e| matches!(e, Event::Checked));
+    assert_eq!(titles(&lib)[0], "a/1/x.flac edited");
+
+    let (m, lib) = settled();
+    let lib = std::sync::Arc::new(lib);
+    let mut rx = lib.subscribe();
+    edit(&m, "a/1/x.flac", "again");
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    db.execute("UPDATE setting SET value = value - 90000 WHERE name = 'checked'", []).unwrap();
+    lib.scan_at_start();
+    wait_for(&mut rx, |e| matches!(e, Event::Checked));
+    assert_eq!(titles(&lib)[0], "a/1/x.flac again");
+}
+
+#[test]
+fn the_check_is_silent_and_makes_way_for_a_scan() {
+    let m = Music::new();
+    for i in 0..3000 {
+        let dir = m.dir().join(format!("{i}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("x.wma"), b"").unwrap();
+        settle(&dir);
+    }
+    m.track("a/1/x.flac", "1", "a", "old", 1);
+    settle(&m.dir().join("a/1"));
+    let lib = std::sync::Arc::new(m.scanned());
+    // Only the check can find it, and it comes last.
+    edit(&m, "a/1/x.flac", "edited");
+    let mut rx = lib.subscribe();
+    let end = |e: &Event| {
+        assert!(!matches!(e, Event::Checked), "the check went on");
+        matches!(e, Event::Scan(s) if !s.running)
+    };
+    lib.request_scan();
+    wait_for(&mut rx, end);
+    assert!(!lib.is_scanning() && !lib.scan_progress().running);
+    lib.request_scan();
+    wait_for(&mut rx, end);
+    wait_for(&mut rx, |e| {
+        assert!(!matches!(e, Event::Scan(_)), "the check tells nobody");
+        matches!(e, Event::Checked)
+    });
+    assert!(titles(&lib).contains(&"a/1/x.flac edited".to_string()));
+}
+
+/// A copy changes the time of the folder when it begins, not when it ends.
+#[test]
+fn a_file_that_was_still_being_copied_is_looked_at_again() {
+    let (m, lib) = settled();
+    let time = fs::metadata(m.dir().join("a/1")).unwrap().modified().unwrap() + std::time::Duration::from_secs(60);
+    fs::write(m.dir().join("a/1/copy.flac"), &fs::read(fixture("tone.flac")).unwrap()[..50]).unwrap();
+    fs::File::open(m.dir().join("a/1")).unwrap().set_modified(time).unwrap();
+    assert_eq!(lib.quick_scan().unwrap().added, 1);
+    edit(&m, "a/1/copy.flac", "whole");
+    lib.quick_scan().unwrap();
+    assert_eq!(titles(&lib)[0], "a/1/copy.flac whole");
+}
+
+#[test]
+fn a_check_without_the_share_does_not_count() {
+    let m = Music::new();
+    let (share, away) = (m.tmp.path().join("share"), m.tmp.path().join("away"));
+    fs::create_dir(&share).unwrap();
+    std::os::unix::fs::symlink(&share, m.dir().join("nas")).unwrap();
+    m.track("nas/a/1/x.flac", "1", "a", "old", 1);
+    settle(&share.join("a/1"));
+    let lib = std::sync::Arc::new(m.scanned());
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    db.execute("DELETE FROM setting WHERE name = 'checked'", []).unwrap();
+    edit(&m, "nas/a/1/x.flac", "edited");
+    fs::rename(&share, &away).unwrap();
+    lib.scan().unwrap();
+    fs::rename(&away, &share).unwrap();
+    let mut rx = lib.subscribe();
+    lib.scan_at_start();
+    wait_for(&mut rx, |e| matches!(e, Event::Checked));
+    assert_eq!(titles(&lib), ["nas/a/1/x.flac edited"]);
+}
+
+/// Thousands of folders, one song that only a check finds first and one last.
+fn long_check() -> (Music, std::sync::Arc<ampd::library::Library>) {
+    let m = Music::new();
+    for i in 0..3000 {
+        let dir = m.dir().join(format!("b{i}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("x.wma"), b"").unwrap();
+        settle(&dir);
+    }
+    for album in ["a/1", "z/1"] {
+        m.track(&format!("{album}/x.flac"), "1", "a", "old", 1);
+        settle(&m.dir().join(album));
+    }
+    let lib = std::sync::Arc::new(m.scanned());
+    (m, lib)
+}
+
+/// What an interrupted check has stored is not found a second time.
+#[test]
+fn an_interrupted_check_tells_what_it_has_changed() {
+    let (m, lib) = long_check();
+    edit(&m, "a/1/x.flac", "edited");
+    let mut rx = lib.subscribe();
+    lib.request_scan();
+    wait_for(&mut rx, |e| matches!(e, Event::Scan(s) if !s.running));
+    // The writer stores what it has when the walk is broken off.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    lib.request_scan();
+    wait_for(&mut rx, |e| matches!(e, Event::Checked));
+    assert_eq!(titles(&lib)[0], "a/1/x.flac edited");
+}
+
+#[test]
+fn a_check_comes_to_its_end_however_often_a_scan_is_requested() {
+    let (m, lib) = long_check();
+    edit(&m, "z/1/x.flac", "edited");
+    let mut rx = lib.subscribe();
+    for _ in 0..5 {
+        lib.request_scan();
+        wait_for(&mut rx, |e| matches!(e, Event::Scan(s) if !s.running));
+    }
+    assert_eq!(titles(&lib).last().unwrap(), "z/1/x.flac edited");
+}
+
+/// A share that turns up during the check is a matter of hours.
+#[test]
+fn a_check_that_finds_a_lot_becomes_a_scan() {
+    let (m, lib) = settled();
+    let lib = std::sync::Arc::new(lib);
+    for i in 0..600 {
+        fs::write(m.dir().join(format!("a/1/{i}.wma")), b"").unwrap();
+    }
+    settle(&m.dir().join("a/1"));
+    let time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::open(m.dir().join("a/1")).unwrap().set_modified(time).unwrap();
+    // As the scans before had seen the folder, without the files.
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(m.dir().join("a/1")).unwrap();
+    db.execute("UPDATE folder SET mtime = ? WHERE path = 'a/1'", [meta.mtime() * 1_000_000_000 + meta.mtime_nsec()]).unwrap();
+    let mut rx = lib.subscribe();
+    lib.request_scan();
+    for _ in 0..2 {
+        wait_for(&mut rx, |e| matches!(e, Event::Scan(s) if s.running));
+        wait_for(&mut rx, |e| matches!(e, Event::Scan(s) if !s.running));
+    }
+    assert_eq!(lib.status().unwrap().tracks, 602);
+}
