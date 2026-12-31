@@ -2,7 +2,7 @@
 name = "ampd"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 description = "Music player daemon that speaks the MPD protocol"
 license = "MIT"
 
@@ -10,6 +10,7 @@ license = "MIT"
 alsa = { version = "0.12", optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "ws", "tokio", "query"] }
 env_logger = "0.11.13"
+filmcraft-ac3 = "0.9.0"
 form_urlencoded = "1.2.3"
 lofty = "0.26.0"
 log = "0.4.35"

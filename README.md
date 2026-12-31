@@ -9,7 +9,8 @@ Works today:
 - the music library: scanning, SQLite, search
 - the [library interface](docs/library-api.md), local HTTP for audiocontrol
 - gapless playback of local FLAC, MP3, AAC, ALAC, Vorbis, Opus, WAV and AIFF
-  files through ALSA
+  files through ALSA, and of AC-3 and E-AC-3 in MP4. Dolby Atmos plays as the
+  5.1 mix in the file, without the height effects
 - radio and files over HTTP and HTTPS: MP3, AAC and HE-AAC, Ogg (Vorbis, Opus,
   FLAC), HLS, M3U and PLS playlists, station names and titles. A lost station
   is called again
@@ -36,7 +37,7 @@ has no volume of its own. Without the control, volume commands fail.
 
 ## Build and test
 
-Rust 1.89 or newer and a C compiler, for the bundled SQLite.
+Rust 1.95 or newer and a C compiler, for the bundled SQLite.
 
 ```sh
 cargo test

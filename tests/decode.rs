@@ -27,7 +27,8 @@ fn error(samples: &[f64], rate: f64, from: usize) -> f64 {
 
 const LOSSLESS: &[&str] = &["tone.flac", "tone.m4a", "tone.wav", "tone.aiff"];
 /// With the error each codec is allowed, of a tone at 0.125.
-const LOSSY: &[(&str, u32, f64)] = &[("tone.mp3", 44100, 0.03), ("tone.ogg", 44100, 0.03), ("tone.opus", 48000, 0.05), ("tone-aac.m4a", 44100, 0.03)];
+const LOSSY: &[(&str, u32, f64)] = &[("tone.mp3", 44100, 0.03), ("tone.ogg", 44100, 0.03), ("tone.opus", 48000, 0.05), ("tone-aac.m4a", 44100, 0.03),
+    ("tone-ac3.m4a", 44100, 0.03), ("tone-eac3.m4a", 44100, 0.03)];
 
 #[test]
 fn lossless_files_are_decoded_exactly() {
@@ -67,6 +68,39 @@ fn seeking_lands_on_the_exact_frame() {
     }
 }
 
+/// How much of a tone there is.
+fn level(samples: &[f64], hz: f64, rate: f64) -> f64 {
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, s) in samples.iter().enumerate() {
+        let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / rate).sin_cos();
+        (re, im) = (re + s * cos, im + s * sin);
+    }
+    2.0 * re.hypot(im) / samples.len() as f64
+}
+
+/// Voices from the back, or in the subwoofer, are what a wrong order sounds like.
+#[test]
+fn surround_channels_keep_their_place() {
+    let mut d = open("surround-eac3.m4a");
+    let f = d.format();
+    assert_eq!((f.rate, f.channels), (48000, 6));
+    assert_eq!(d.duration_ms(), Some(500));
+    let mut all = vec![];
+    while let Some(block) = d.next().unwrap() {
+        all.extend(block.samples.iter().map(|s| f64::from(*s) / 2f64.powi(31)));
+    }
+    assert_eq!(all.len(), 24000 * 6);
+    let tones = [300.0, 500.0, 700.0, 60.0, 900.0, 1100.0];
+    for channel in 0..6 {
+        // Whole periods of every tone.
+        let samples: Vec<f64> = all.iter().skip(channel).step_by(6).skip(4800).take(9600).copied().collect();
+        for (i, hz) in tones.iter().enumerate() {
+            let (got, wanted) = (level(&samples, *hz, 48000.0), if i == channel { 0.1 } else { 0.0 });
+            assert!((got - wanted).abs() < 0.01, "channel {channel}, {hz} Hz: {got}");
+        }
+    }
+}
+
 #[test]
 fn the_format_and_duration_are_known_at_once() {
     let d = open("tone.wav");
@@ -99,6 +133,27 @@ fn a_damaged_packet_does_not_end_the_song() {
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(e) => panic!("damage at {hit}: {e}"),
+            }
+        }
+    }
+}
+
+/// A new decoder must not end the program, whatever is in the file.
+#[test]
+fn damaged_ac3_is_harmless() {
+    for name in ["tone-ac3.m4a", "tone-eac3.m4a", "surround-eac3.m4a"] {
+        let whole = std::fs::read(fixture(name)).unwrap();
+        let mdat = whole.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+        let moov = whole.windows(4).position(|w| w == b"moov").unwrap();
+        let end = if moov > mdat { moov - 4 } else { whole.len() };
+        for i in 0..100 {
+            let mut bytes = whole.clone();
+            // The headers of the first packets, then all over the file.
+            let at = mdat + if i < 50 { i } else { i * 7919 % (end - mdat) };
+            bytes[at] ^= 1 << (i % 8) | (i * 31) as u8;
+            let Ok(mut d) = Decoder::open(Box::new(std::io::Cursor::new(bytes)), Some("m4a")) else { continue };
+            while let Ok(Some(block)) = d.next() {
+                assert!(block.samples.len() <= 1536 * 6, "{name}, byte {at}");
             }
         }
     }

@@ -139,6 +139,7 @@ and one iOS client.
 | FLAC, MP3, Vorbis, WAV, ALAC, AIFF | Symphonia 0.6 | not yet |
 | AAC, HE-AAC | `rusty_aac` 2.3 | 8 of 8 live stations match FFmpeg (correlation 0.99999 or better) |
 | Opus | `ruopus` 0.2 | matches libopus at 24, 64 and 160 kbit/s (0.99998) |
+| AC-3, E-AC-3 | `filmcraft-ac3` 0.9 | two songs in 5.1 match FFmpeg (0.999 or better) |
 
 `syom`, the other AAC candidate, failed on 5 of the same 8 stations. Symphonia
 decodes only the basic layer of HE-AAC. The recordings were 44.1 kHz stereo; it

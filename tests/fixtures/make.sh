@@ -12,6 +12,13 @@ ffmpeg -v error -y $src $tags -c:a libvorbis tone.ogg
 ffmpeg -v error -y $src $tags -c:a libopus tone.opus
 ffmpeg -v error -y $src -i cover.jpg -map 0 -map 1 $tags -c:a libmp3lame -c:v copy -disposition:v attached_pic tone.mp3
 ffmpeg -v error -y $src $tags -c:a aac -b:a 128k tone-aac.m4a
+# ffmpeg takes the 256 samples of delay off the length it writes for these.
+longer='-f lavfi -i aevalsrc=sin(2*PI*440*t)/8:d=0.505805:s=44100'
+ffmpeg -v error -y $longer $tags -c:a ac3 -b:a 96k tone-ac3.m4a
+ffmpeg -v error -y $longer $tags -c:a eac3 -b:a 96k -f mp4 tone-eac3.m4a
+# Left, right, centre, low frequencies, and the two at the back.
+ffmpeg -v error -y -f lavfi -i "aevalsrc=0.1*sin(2*PI*300*t)|0.1*sin(2*PI*500*t)|0.1*sin(2*PI*700*t)|0.1*sin(2*PI*60*t)|0.1*sin(2*PI*900*t)|0.1*sin(2*PI*1100*t):c=5.1:s=48000:d=0.505334" \
+  -c:a eac3 -b:a 384k -f mp4 surround-eac3.m4a
 ffmpeg -v error -y $src $tags -c:a pcm_s24le tone.wav
 ffmpeg -v error -y $src $tags -c:a pcm_s16be tone.aiff
 

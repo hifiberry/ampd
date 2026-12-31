@@ -837,6 +837,7 @@ const DECODERS: &[(&str, &[&str], &[&str])] = &[
     ("flac", &["flac"], &["audio/flac"]),
     ("mp3", &["mp3"], &["audio/mpeg"]),
     ("aac", &["aac", "m4a", "m4b", "mp4"], &["audio/aac", "audio/aacp", "audio/mp4"]),
+    ("ac3", &["m4a", "mp4"], &["audio/ac3", "audio/eac3"]),
     ("vorbis", &["ogg", "oga"], &["audio/ogg", "audio/vorbis"]),
     ("opus", &["opus"], &["audio/opus"]),
     ("pcm", &["wav", "aif", "aiff"], &["audio/wav", "audio/aiff"]),
