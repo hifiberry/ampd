@@ -140,7 +140,6 @@ fn store(conn: &Connection, f: &File, t: Option<&Tags>) -> rusqlite::Result<Opti
     let t = t.unwrap_or(&nothing);
     let folder = album_folder(db::dir_of(&f.path));
     let album_artist = pack(&t.album_artists);
-    let album_id = t.album.as_ref().map(|album| stable_id(&[&album_artist, album, folder]));
     let old: Option<Option<i64>> = conn
         .prepare_cached("SELECT album_id FROM song WHERE path = ?")?
         .query_row([&f.path], |r| r.get(0))
@@ -149,6 +148,12 @@ fn store(conn: &Connection, f: &File, t: Option<&Tags>) -> rusqlite::Result<Opti
         return Ok(None);
     }
     let artist = pack(&t.artists);
+    let album_id = match &t.album {
+        Some(album) => Some(stable_id(&[&album_artist, album, folder])),
+        None if unread => None,
+        // Loose songs are kept together by artist.
+        None => Some(stable_id(&[if album_artist.is_empty() { &artist } else { &album_artist }, "", folder])),
+    };
     let id: i64 = conn
         .prepare_cached(
             "INSERT INTO song(path, mtime, size, title, artist, album, album_id, album_artist, track, disc, date,

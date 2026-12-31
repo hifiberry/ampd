@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: ampd [--music-dir DIR] [--db FILE] [--api ADDRESS:PORT]
             [--config FILE] [--port PORT] [--mixer DEVICE CONTROL]
-            [--output alsa|null]
+            [--player-config FILE] [--output alsa|null]
 
   --music-dir  the music folder       (/var/lib/mpd/music)
   --db         the library database   (/var/lib/ampd/library.db)
@@ -20,6 +20,8 @@ const USAGE: &str = "usage: ampd [--music-dir DIR] [--db FILE] [--api ADDRESS:PO
   --config     an mpd.conf to take settings from
   --port       the port for the MPD protocol, instead of the configured one
   --mixer      the ALSA mixer control for the volume, instead of the configured one
+  --player-config  audiocontrol's settings for this player; its
+               artist_separator says where album artists are split
   --output     null plays nothing, at the right speed";
 
 struct Args {
@@ -27,6 +29,7 @@ struct Args {
     db: PathBuf,
     api: SocketAddr,
     config: Option<PathBuf>,
+    player_config: Option<PathBuf>,
     port: Option<u16>,
     mixer: Option<(String, String)>,
     silent: bool,
@@ -38,6 +41,7 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args, String> {
         db: "/var/lib/ampd/library.db".into(),
         api: SocketAddr::from(([127, 0, 0, 1], 6601)),
         config: None,
+        player_config: None,
         port: None,
         mixer: None,
         silent: false,
@@ -55,6 +59,7 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--config" => args.config = Some(value()?.into()),
+            "--player-config" => args.player_config = Some(value()?.into()),
             "--port" => {
                 let text = value()?;
                 args.port = Some(text.parse().map_err(|_| format!("not a port: {text}"))?);
@@ -105,6 +110,28 @@ fn sound(silent: bool, _settings: &Settings) -> Result<Sound, String> {
     Err("this ampd was built without ALSA; use --output null".into())
 }
 
+/// Where audiocontrol is told to split album artists. Both have to agree, or
+/// an artist is another one after a change from MPD.
+fn separators(file: &std::path::Path) -> Option<Vec<String>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) => {
+            log::info!("{}: {e}; album artists are split as usual", file.display());
+            return None;
+        }
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(settings) => {
+            let list = settings.get("mpd")?.get("artist_separator")?.as_array()?;
+            Some(list.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+        }
+        Err(e) => {
+            log::warn!("{}: {e}; album artists are split as usual", file.display());
+            None
+        }
+    }
+}
+
 async fn damaged(lib: &Library) {
     while !lib.is_damaged() {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -125,7 +152,11 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
     let (output, mixer) = sound(args.silent, &settings)?;
-    let lib = Arc::new(Library::open(Config::new(&music_dir, &args.db))?);
+    let mut library = Config::new(&music_dir, &args.db);
+    if let Some(given) = args.player_config.as_deref().and_then(separators) {
+        library.separators = given;
+    }
+    let lib = Arc::new(Library::open(library)?);
     let player = Arc::new(Player::new(Arc::new(move |uri: &str, cancel: &Cancel| source::open(&music_dir, uri, cancel)), output));
     player.set_replay_gain(settings.replay_gain);
     let playlists = settings.playlist_dir.clone().unwrap_or_else(|| args.db.with_file_name("playlists"));
@@ -202,6 +233,14 @@ mod tests {
         assert!(parse(&["--api", "[::1]:7000"]).is_ok());
         assert!(parse(&["--db"]).is_err());
         assert!(parse(&["--dbb", "x"]).is_err());
+    }
+
+    #[test]
+    fn artists_are_split_where_audiocontrol_says() {
+        let packaged = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/mpd.json");
+        assert_eq!(separators(&packaged).unwrap(), [",", "feat. "]);
+        assert_eq!(separators(std::path::Path::new("/does/not/exist")), None);
+        assert_eq!(separators(std::path::Path::new("/etc/hostname")), None);
     }
 
     /// The start script finds the sound card; mpd.conf may name an old one.

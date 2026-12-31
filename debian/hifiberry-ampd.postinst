@@ -23,3 +23,10 @@ if [ "$1" = configure ] && [ -d /run/systemd/system ] && [ -f /etc/hifiberry.use
         systemctl --user -M "$user@" try-restart ampd.service || true
     fi
 fi
+
+# audiocontrol reads the library either from ampd or over the MPD protocol, and
+# decides that when it connects. It has to look again when the player is
+# another one. An update of this package changes nothing for it.
+if [ "$1" = configure ] && [ -z "$2" ] && [ -d /run/systemd/system ]; then
+    systemctl try-restart audiocontrol.service || true
+fi

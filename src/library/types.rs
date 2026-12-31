@@ -133,6 +133,7 @@ pub struct AlbumQuery {
 
 #[derive(Debug, Clone, Default)]
 pub struct ArtistQuery {
+    pub mbid: Option<String>,
     pub name: Option<String>,
     pub genres: Vec<String>,
     pub text: Option<String>,

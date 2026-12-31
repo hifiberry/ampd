@@ -31,4 +31,5 @@ also while ampd is stopped. MPD's package announces the pretty host name.
 ## Before the package replaces hifiberry-mpd
 
 Try it on a device: sound, volume with the hardware mixer, a network share.
-`check-image` in hifiberry-os asks for `hifiberry-mpd` by name.
+The script that checks the images of hifiberry-os asks for `hifiberry-mpd` by
+name.

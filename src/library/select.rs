@@ -167,7 +167,7 @@ impl Filter {
                 args.push(Value::Text(value.clone()));
             }
             Filter::Tag { tag: Some(Tag::Album), kind: Match::Equals, value, fold: false } if !value.is_empty() => {
-                out.push_str("(album_id IS NOT NULL AND album_id IN (SELECT id FROM album WHERE sort = ? AND name = ?))");
+                out.push_str("(album IS NOT NULL AND album_id IN (SELECT id FROM album WHERE sort = ? AND name = ?))");
                 args.extend([fold(value), value.clone()].map(Value::Text));
             }
             Filter::Tag { tag: Some(tag), kind, value, fold: folded } => {

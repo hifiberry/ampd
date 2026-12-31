@@ -370,7 +370,8 @@ impl Server {
                 let artists = self.lib.values(&[Tag::Artist], &Filter::And(vec![]))?;
                 let (songs, length) = self.lib.count(&Filter::And(vec![]))?;
                 out.pair("artists", artists.iter().filter(|a| !a[0].is_empty()).count());
-                out.pair("albums", status.albums);
+                // Clients know albums from tags alone.
+                out.pair("albums", status.albums.saturating_sub(self.lib.unknown_albums()?));
                 out.pair("songs", songs);
                 out.pair("uptime", self.started.elapsed().as_secs());
                 out.pair("db_playtime", length.div_ceil(1000));

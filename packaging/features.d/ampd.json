@@ -1,0 +1,8 @@
+{
+  "name": "Music Player Daemon",
+  "provided_by": "hifiberry-ampd",
+  "systemd_services": ["ampd.service"],
+  "icon": "music",
+  "category": "player",
+  "disposition": "disable"
+}

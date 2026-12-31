@@ -177,6 +177,16 @@ fn search_and_filters() {
 }
 
 #[test]
+fn a_song_without_album_is_not_in_one_for_clients() {
+    let m = Music::new();
+    m.song("x.flac", &[(ItemKey::TrackTitle, "x"), (ItemKey::TrackArtist, "Ann")]);
+    let d = start(m, Access::default(), None);
+    let mut c = Raw::new(&d);
+    assert_eq!(c.get("find album \"Unknown Album\"", "file").len(), 0);
+    assert_eq!(c.get("find album \"\"", "file"), ["x.flac"]);
+}
+
+#[test]
 fn list_gives_each_value_once() {
     let d = daemon();
     let mut c = Raw::new(&d);
