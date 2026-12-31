@@ -15,7 +15,7 @@ Ask for what you need when you need it. There is no reason to keep a copy.
 | `GET /artists`, `GET /artists/{id}` | album artists with `album_count` and `metadata`; the biography only with one artist |
 | `GET /tracks`, `GET /tracks/{id}` | songs, by path |
 | `GET /genres` | genres with the number of albums |
-| `GET /albums/{id}/cover`, `GET /tracks/{id}/cover` | the image; 404 if there is none |
+| `GET /albums/{id}/cover`, `GET /tracks/{id}/cover` | the image; 404 if there is none, 500 if the music cannot be read |
 | `POST /library/update` | 202; looks for new, changed and removed files |
 | `POST /enrichment` | stores details that were looked up elsewhere |
 | `GET /events` | WebSocket |

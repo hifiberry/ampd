@@ -52,23 +52,33 @@ fn in_file(path: &Path) -> Option<Image> {
     Some(Image { mime: mime(&data).into(), data })
 }
 
+/// Clients remember that there is no cover. If the song is not there either,
+/// a drive or a share is away, and nothing is known about covers.
+fn none_only_if_there(image: Option<Image>, song: &Path) -> Result<Option<Image>> {
+    if image.is_none() {
+        std::fs::metadata(song)?;
+    }
+    Ok(image)
+}
+
 impl Library {
     pub fn album_cover(&self, id: Id) -> Result<Option<Image>> {
         let Some(found) = self.album(id)? else { return Ok(None) };
         let root = self.music_dir();
         let Some(first) = found.tracks.first().map(|t| root.join(&t.path)) else { return Ok(None) };
-        Ok(first
+        let image = first
             .parent()
             .and_then(in_folder)
             .or_else(|| in_folder(&root.join(&found.album.folder)))
-            .or_else(|| in_file(&first)))
+            .or_else(|| in_file(&first));
+        none_only_if_there(image, &first)
     }
 
     /// A song's own image first: in a folder of singles each has its own.
     pub fn track_cover(&self, id: Id) -> Result<Option<Image>> {
         let Some(track) = self.track(id)? else { return Ok(None) };
         let path = self.music_dir().join(&track.path);
-        Ok(in_file(&path).or_else(|| path.parent().and_then(in_folder)))
+        none_only_if_there(in_file(&path).or_else(|| path.parent().and_then(in_folder)), &path)
     }
 
     /// The image in a song's folder.
