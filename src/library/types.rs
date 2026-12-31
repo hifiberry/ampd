@@ -161,8 +161,55 @@ pub struct ScanReport {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Changed { version: String, generation: String },
-    /// `done` counts the new and changed files read so far.
-    Scan { running: bool, done: u64 },
+    /// Every few seconds while a scan runs, and when it ends.
+    Scan(Box<ScanProgress>),
+}
+
+/// What a scan does and how far it is. Without one, only `last` is filled.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScanProgress {
+    pub running: bool,
+    /// In seconds since 1970.
+    pub started: Option<u64>,
+    pub elapsed_s: u64,
+    /// Music files seen so far; all of them once `counted`.
+    pub files_found: u64,
+    pub counted: bool,
+    /// New and changed files among them. Only their tags are read.
+    pub to_read: u64,
+    pub read: u64,
+    pub unreadable: u64,
+    /// Of all files, how many are dealt with. None while it is not known how
+    /// many there are.
+    pub percent: Option<f64>,
+    pub remaining_s: Option<u64>,
+    /// The folder looked through now, until all are.
+    pub folder: Option<String>,
+    /// The files being read now.
+    pub reading: Vec<String>,
+    /// The song read last.
+    pub song: Option<ScanSong>,
+    pub last: Option<LastScan>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScanSong {
+    pub path: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+/// The last scan since the start of the program.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LastScan {
+    /// In seconds since 1970.
+    pub finished: u64,
+    pub took_s: u64,
+    /// Why it did not get to the end.
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub report: ScanReport,
 }
 
 /// What was looked up about an artist. The fields replace what was stored.

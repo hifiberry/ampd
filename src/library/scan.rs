@@ -1,7 +1,8 @@
 //! Bringing the database in line with the music folder.
 //!
 //! One thread walks the folders, a few read tags, and the calling thread
-//! writes. Files are committed in batches, so songs show up while a long scan
+//! writes. The walk runs ahead and leaves its list in a file, so that it is soon
+//! known how much there is to do. Files are committed in batches, so songs show up while a long scan
 //! runs and an interrupted scan goes on where it stopped.
 
 use super::tags::{self, Tags};
@@ -12,13 +13,15 @@ use std::collections::HashSet;
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 /// Reading tags waits for the disk or the network more than for the CPU.
 const TAG_READERS: usize = 4;
 const BATCH: usize = 500;
 const BATCH_TIME: Duration = Duration::from_secs(3);
+const LOG_EVERY: Duration = Duration::from_secs(60);
 
 struct File {
     path: String,
@@ -27,10 +30,60 @@ struct File {
     playable: bool,
 }
 
+/// The files still to be read, in a file of their own: the walk is far ahead
+/// of the readers, and a few hundred thousand paths are a lot of memory.
+fn list(db: &Path) -> std::io::Result<(ListWriter, ListReader)> {
+    let path = db::with_suffix(db, ".scan");
+    let write = std::fs::File::create(&path)?;
+    let read = std::fs::File::open(&path);
+    // It goes with the last of the two that is closed, whatever happens.
+    std::fs::remove_file(&path)?;
+    let (added, waiting) = channel();
+    Ok((ListWriter { file: write, added }, ListReader { file: BufReader::new(read?), waiting }))
+}
+
+struct ListWriter {
+    file: std::fs::File,
+    /// One for each complete line.
+    added: Sender<()>,
+}
+
+impl ListWriter {
+    fn add(&mut self, f: &File) -> std::io::Result<()> {
+        // A path has no line breaks, see [`Walk::folder`].
+        self.file.write_all(format!("{} {} {} {}\n", f.mtime, f.size, u8::from(f.playable), f.path).as_bytes())?;
+        self.added.send(()).map_err(|_| ErrorKind::BrokenPipe.into())
+    }
+}
+
+struct ListReader {
+    file: BufReader<std::fs::File>,
+    waiting: Receiver<()>,
+}
+
+impl ListReader {
+    /// Waits for the walk. None at its end.
+    fn next(&mut self) -> Option<std::io::Result<File>> {
+        self.waiting.recv().ok()?;
+        let mut line = String::new();
+        if let Err(e) = self.file.read_line(&mut line) {
+            return Some(Err(e));
+        }
+        let mut parts = line.trim_end_matches('\n').splitn(4, ' ');
+        let mut part = || parts.next().unwrap_or_default();
+        let (mtime, size, playable, path) = (part().parse(), part().parse(), part() == "1", part().to_string());
+        Some(match (mtime, size) {
+            (Ok(mtime), Ok(size)) if !path.is_empty() => Ok(File { path, mtime, size, playable }),
+            _ => Err(std::io::Error::other("the list of files to read is damaged")),
+        })
+    }
+}
+
 struct Walk<'a> {
+    lib: &'a Library,
     root: &'a Path,
     db: &'a Connection,
-    jobs: SyncSender<File>,
+    jobs: ListWriter,
     seen: HashSet<i64>,
     /// Folders whose songs must be kept: we could not look inside.
     unavailable: Vec<String>,
@@ -58,6 +111,7 @@ impl Walk<'_> {
         if self.inside.contains(&key) {
             return Ok(());
         }
+        self.lib.progress(|p| p.folder(rel));
         let entries = std::fs::read_dir(self.root.join(rel)).and_then(|d| d.collect::<std::io::Result<Vec<_>>>());
         let mut entries = match entries {
             Ok(e) => e,
@@ -119,12 +173,14 @@ impl Walk<'_> {
         if let Some((id, mtime, size, was_playable)) = known {
             self.seen.insert(id);
             if (mtime, size, was_playable) == (file.mtime, file.size, playable) {
+                self.lib.progress(|p| p.found(Instant::now(), false));
                 return Ok(());
             }
         }
-        // The readers stop only when the writer failed; it has the error.
-        let _ = self.jobs.send(file);
-        Ok(())
+        self.lib.progress(|p| p.found(Instant::now(), true));
+        // The readers stop before the walk only when the writer failed, which
+        // has the error. This one just ends the walk.
+        Ok(self.jobs.add(&file)?)
     }
 }
 
@@ -177,19 +233,58 @@ fn store(conn: &Connection, f: &File, t: Option<&Tags>) -> rusqlite::Result<Opti
     Ok(Some((id, old.is_none(), [old.flatten(), album_id])))
 }
 
+fn song(path: &str, tags: &Tags) -> ScanSong {
+    ScanSong {
+        path: path.to_string(),
+        title: tags.title.clone(),
+        artist: tags.artists.first().or(tags.album_artists.first()).cloned(),
+        album: tags.album.clone(),
+    }
+}
+
+/// One line for the log.
+impl std::fmt::Display for ScanProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "scan: {} of {} new or changed files read", self.read, self.to_read)?;
+        match self.percent {
+            Some(percent) => write!(f, ", {percent} %")?,
+            None => write!(f, ", still counting ({} found)", self.files_found)?,
+        }
+        if let Some(s) = self.remaining_s {
+            write!(f, ", {}:{:02} h left", s / 3600, s % 3600 / 60)?;
+        }
+        match &self.song {
+            Some(song) => write!(f, "; {}", song.path),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Resets the flag and reports the end however the scan ends.
-struct Running<'a>(&'a Library, u64);
+struct Running<'a>(&'a Library);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
+        *self.0.progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.0.scanning.store(false, Ordering::SeqCst);
-        self.0.emit(Event::Scan { running: false, done: self.1 });
+        self.0.emit(Event::Scan(Box::new(self.0.scan_progress())));
     }
 }
 
 impl Library {
     /// Look for new, changed and removed files. Blocks until done.
     pub fn scan(&self) -> Result<ScanReport> {
-        let result = self.look();
+        if self.scanning.swap(true, Ordering::SeqCst) {
+            return Err(Error::ScanRunning);
+        }
+        let _running = Running(self);
+        let began = Instant::now();
+        let result = self.look(began);
+        *self.last_scan.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastScan {
+            finished: unix(std::time::SystemTime::now()),
+            took_s: began.elapsed().as_secs(),
+            error: result.as_ref().err().map(|e| e.to_string()),
+            report: result.as_ref().cloned().unwrap_or_default(),
+        });
         if let Err(Error::Db(e)) = &result && db::is_damage(e) {
             log::error!("the library is damaged and will be rebuilt at the next start");
             db::mark_damaged(&self.config.db);
@@ -198,12 +293,12 @@ impl Library {
         result
     }
 
-    fn look(&self) -> Result<ScanReport> {
-        if self.scanning.swap(true, Ordering::SeqCst) {
-            return Err(Error::ScanRunning);
-        }
-        let mut running = Running(self, 0);
-        self.emit(Event::Scan { running: true, done: 0 });
+    fn look(&self, began: Instant) -> Result<ScanReport> {
+        let reader = db::open_reader(&self.config.db)?;
+        let known = db::known_files(&reader)?;
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(progress::Progress::new(began, unix(std::time::SystemTime::now()), known));
+        self.emit(Event::Scan(Box::new(self.scan_progress())));
         let root = self.config.music_dir.as_path();
         let root_meta = std::fs::metadata(root)?;
         std::fs::read_dir(root)?;
@@ -211,29 +306,35 @@ impl Library {
         // Without a folder around it, it is a disk of its own as `/` is.
         let around = std::fs::canonicalize(root)?.parent().and_then(|p| std::fs::metadata(p).ok()).map_or(root_meta.dev(), |m| m.dev());
 
-        let reader = db::open_reader(&self.config.db)?;
         let mounts = reader.prepare("SELECT path FROM mount")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        let (jobs, job_queue) = sync_channel::<File>(256);
-        let (results, result_queue) = sync_channel::<(File, Option<Tags>)>(256);
-        // Shared by the readers alone: once they are gone, so is the queue,
-        // and a walk that is still sending ends instead of waiting for ever.
+        let (jobs, job_queue) = list(&self.config.db)?;
+        let (results, result_queue) = sync_channel::<std::io::Result<(File, Option<Tags>)>>(256);
+        // Shared by the readers alone: once they are gone, so is the list, and
+        // a walk that still adds to it ends.
         let job_queue = std::sync::Arc::new(Mutex::new(job_queue));
         let mut report = ScanReport::default();
 
         let (seen, unavailable, mounted) = std::thread::scope(|s| {
             let walk = s.spawn(move || {
                 let mut w = Walk {
-                    root, db: &reader, jobs, seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
+                    lib: self, root, db: &reader, jobs, seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
                 };
-                w.folder("", &root_meta, linked, around).map(|()| (w.seen, w.unavailable, w.mounted))
+                w.folder("", &root_meta, linked, around)?;
+                self.progress(|p| p.counted(Instant::now()));
+                Ok::<_, Error>((w.seen, w.unavailable, w.mounted))
             });
             for _ in 0..TAG_READERS {
                 let (job_queue, results) = (job_queue.clone(), results.clone());
                 s.spawn(move || loop {
-                    let job = job_queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    let Ok(file) = job else { break };
-                    let tags = tags::read(&root.join(&file.path));
-                    if results.send((file, tags)).is_err() {
+                    let job = job_queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some(file) = job else { break };
+                    let result = file.map(|file| {
+                        self.progress(|p| p.begin(&file.path));
+                        let tags = tags::read(&root.join(&file.path));
+                        self.progress(|p| p.end(Instant::now(), &file.path, tags.as_ref().map(|t| song(&file.path, t))));
+                        (file, tags)
+                    });
+                    if results.send(result).is_err() {
                         break;
                     }
                 });
@@ -244,12 +345,18 @@ impl Library {
 
             let mut new_ids = Vec::new();
             let mut open = true;
+            let mut told = Instant::now();
             while open {
+                self.emit(Event::Scan(Box::new(self.scan_progress())));
+                if told.elapsed() >= LOG_EVERY {
+                    told = Instant::now();
+                    log::info!("{}", self.scan_progress());
+                }
                 let mut batch = Vec::new();
                 let until = Instant::now() + BATCH_TIME;
                 while batch.len() < BATCH {
                     match result_queue.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                        Ok(r) => batch.push(r),
+                        Ok(r) => batch.push(r?),
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => {
                             open = false;
@@ -270,8 +377,6 @@ impl Library {
                     }
                     self.refresh(tx, albums)
                 })?;
-                running.1 += batch.len() as u64;
-                self.emit(Event::Scan { running: true, done: running.1 });
             }
             let (mut seen, unavailable, mounted) = walk.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
             seen.extend(new_ids);
@@ -284,6 +389,9 @@ impl Library {
         tx.execute("DELETE FROM mount", [])?;
         for path in &mounted {
             tx.execute("INSERT INTO mount VALUES(?)", [path])?;
+        }
+        if let Some(files) = self.progress(|p| p.files()) {
+            db::set_known_files(&tx, files)?;
         }
         tx.commit()?;
         drop(writer);
@@ -332,7 +440,8 @@ impl Library {
     /// One transaction that changes the library, with its version and event.
     fn write(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> Result<()> {
         let mut writer = self.writer();
-        let tx = writer.transaction()?;
+        // Waits here if another program writes, instead of failing half way.
+        let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         f(&tx)?;
         db::bump(&tx)?;
         let (version, generation) = db::tokens(&tx)?;

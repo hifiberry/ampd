@@ -35,6 +35,7 @@ pub async fn serve(listener: TcpListener, lib: Arc<Library>) -> std::io::Result<
 fn router(lib: Arc<Library>) -> Router {
     Router::new()
         .route("/library", get(status))
+        .route("/library/scan", get(scan))
         .route("/library/update", post(update))
         .route("/albums", get(albums))
         .route("/albums/{id}", get(album))
@@ -209,6 +210,10 @@ async fn list<T: Serialize>(
 
 async fn status(State(lib): Lib) -> std::result::Result<Json<Status>, Failure> {
     blocking(lib, |lib| lib.status()).await.map(Json)
+}
+
+async fn scan(State(lib): Lib) -> Json<ScanProgress> {
+    Json(lib.scan_progress())
 }
 
 async fn update(State(lib): Lib) -> StatusCode {

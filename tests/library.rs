@@ -374,9 +374,42 @@ fn a_scan_reports_progress_and_the_change() {
     lib.scan().unwrap();
     let mut seen = vec![];
     while let Ok(e) = rx.try_recv() { seen.push(e); }
-    assert!(matches!(seen.first(), Some(Event::Scan { running: true, .. })), "{seen:?}");
+    assert!(matches!(seen.first(), Some(Event::Scan(s)) if s.running), "{seen:?}");
     assert!(seen.iter().any(|e| matches!(e, Event::Changed { .. })));
-    assert!(matches!(seen.last(), Some(Event::Scan { running: false, .. })));
+    let Some(Event::Scan(end)) = seen.last() else { panic!("{seen:?}") };
+    let last = end.last.as_ref().unwrap();
+    assert!(!end.running && last.error.is_none());
+    assert_eq!(last.report.added, 1);
+}
+
+#[test]
+fn a_running_scan_says_what_it_does_and_how_far_it_is() {
+    let m = Music::new();
+    for i in 0..9 {
+        m.track(&format!("a/{i}.flac"), "Gold", "ABBA", &format!("Song {i}"), 1);
+    }
+    let lib = std::sync::Arc::new(m.open());
+    m.track("slow.flac", "Gold", "ABBA", "Slow", 1);
+    let lock = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    // The writer has to wait, and with it the scan.
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let scan = std::thread::spawn({ let lib = lib.clone(); move || lib.scan().unwrap() });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let shown = loop {
+        let shown = lib.scan_progress();
+        if shown.counted && shown.read == 10 { break shown; }
+        assert!(std::time::Instant::now() < until, "{shown:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(shown.running && shown.started.is_some());
+    assert_eq!((shown.files_found, shown.to_read, shown.percent, shown.remaining_s), (10, 10, Some(100.0), Some(0)));
+    let song = shown.song.unwrap();
+    assert_eq!((song.artist.as_deref(), song.album.as_deref()), (Some("ABBA"), Some("Gold")));
+    assert!(song.title.is_some() && song.path.ends_with(".flac"));
+    lock.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(scan.join().unwrap().added, 10);
+    assert_eq!(lib.scan_progress().last.unwrap().report.added, 10);
+    assert!(!m.tmp.path().join("library.db.scan").exists());
 }
 
 /// The threads of a scan feed each other. If the writer stops, all must.
@@ -394,6 +427,7 @@ fn a_scan_that_cannot_write_ends_with_the_error() {
     std::thread::spawn(move || tx.send(scanner.scan().map_err(|e| e.to_string())));
     let result = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the scan hangs");
     assert!(result.unwrap_err().contains("disk full"));
+    assert!(lib.scan_progress().last.unwrap().error.unwrap().contains("disk full"));
     assert!(!lib.is_scanning());
 }
 

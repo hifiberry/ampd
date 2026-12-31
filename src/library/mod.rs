@@ -4,6 +4,7 @@
 mod cover;
 mod db;
 mod enrich;
+mod progress;
 mod query;
 mod scan;
 mod select;
@@ -63,6 +64,8 @@ pub struct Library {
     events: broadcast::Sender<Event>,
     scanning: AtomicBool,
     damaged: AtomicBool,
+    progress: Mutex<Option<progress::Progress>>,
+    last_scan: Mutex<Option<LastScan>>,
     /// When the last scan ended, in seconds since 1970.
     updated: AtomicU64,
     requested: Mutex<Requested>,
@@ -99,6 +102,8 @@ impl Library {
             events: broadcast::channel(64).0,
             scanning: AtomicBool::new(false),
             damaged: AtomicBool::new(false),
+            progress: Mutex::default(),
+            last_scan: Mutex::default(),
             updated: AtomicU64::new(changed.map_or(0, unix)),
             requested: Mutex::default(),
         })
@@ -110,6 +115,18 @@ impl Library {
 
     pub fn is_scanning(&self) -> bool {
         self.scanning.load(Ordering::SeqCst)
+    }
+
+    /// What the running scan does and how far it is, and how the last one went.
+    pub fn scan_progress(&self) -> ScanProgress {
+        let now = self.progress(|p| p.show(std::time::Instant::now())).unwrap_or_default();
+        let last = self.last_scan.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ScanProgress { last, ..now }
+    }
+
+    /// Do something with the state of the running scan, if there is one.
+    fn progress<T>(&self, f: impl FnOnce(&mut progress::Progress) -> T) -> Option<T> {
+        self.progress.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(f)
     }
 
     /// A scan found the database damaged. It is rebuilt when the library is

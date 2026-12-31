@@ -190,14 +190,14 @@ impl Server {
                     Err(_) => return,
                 },
                 event = library.recv() => match event {
-                    Ok(Event::Scan { running: true, done }) => {
-                        scanning = true;
-                        if done > 0 {
+                    Ok(Event::Scan(scan)) if scan.running => {
+                        // Told about once, not at every step.
+                        if std::mem::replace(&mut scanning, true) {
                             continue;
                         }
                         "update"
                     }
-                    Ok(Event::Scan { running: false, .. }) => {
+                    Ok(Event::Scan(_)) => {
                         scanning = false;
                         if std::mem::take(&mut found) {
                             let _ = self.changes.send(subsystem("database").unwrap_or_default());
