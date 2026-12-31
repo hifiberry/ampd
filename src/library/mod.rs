@@ -1,9 +1,11 @@
 //! The music library: scanned from the music folder, kept in SQLite, queried
 //! from disk so that memory does not grow with the collection.
 
+mod ahead;
 mod cover;
 mod db;
 mod enrich;
+mod guess;
 mod progress;
 mod query;
 mod scan;

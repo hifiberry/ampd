@@ -176,7 +176,7 @@ impl Server {
     async fn forward(self: Arc<Self>) {
         let (mut player, mut library) = (self.player.subscribe(), self.lib.subscribe());
         // Clients read everything again for "database": once a scan is enough.
-        let (mut scanning, mut found) = (self.lib.is_scanning(), false);
+        let (mut scanning, mut counted, mut found) = (self.lib.is_scanning(), false, false);
         loop {
             let name = tokio::select! {
                 change = player.recv() => match change {
@@ -191,6 +191,10 @@ impl Server {
                 },
                 event = library.recv() => match event {
                     Ok(Event::Scan(scan)) if scan.running => {
+                        // All songs are listed; their tags may take hours.
+                        if scan.counted && !std::mem::replace(&mut counted, true) && std::mem::take(&mut found) {
+                            let _ = self.changes.send(subsystem("database").unwrap_or_default());
+                        }
                         // Told about once, not at every step.
                         if std::mem::replace(&mut scanning, true) {
                             continue;
@@ -198,7 +202,7 @@ impl Server {
                         "update"
                     }
                     Ok(Event::Scan(_)) => {
-                        scanning = false;
+                        (scanning, counted) = (false, false);
                         if std::mem::take(&mut found) {
                             let _ = self.changes.send(subsystem("database").unwrap_or_default());
                         }

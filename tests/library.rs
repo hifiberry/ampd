@@ -441,7 +441,7 @@ fn a_file_that_could_not_be_read_is_tried_again() {
     mode(&files[0], 0);
     let lib = m.scanned();
     let title = |path: &str| lib.song(path).unwrap().unwrap().title;
-    assert_eq!((title("a/1.flac"), title("a/2.flac").as_deref()), (None, Some("Two")), "listed all the same");
+    assert_eq!((title("a/1.flac").as_deref(), title("a/2.flac").as_deref()), (Some("1"), Some("Two")), "listed by its name");
     mode(&files[0], 0o644);
     lib.scan().unwrap();
     assert_eq!(title("a/1.flac").as_deref(), Some("One"));
@@ -583,4 +583,30 @@ fn an_artist_has_its_biography_and_a_list_of_artists_does_not() {
     assert_eq!((meta.mbid.len(), meta.biography.as_ref()), (1, None));
     let whole = lib.artist(found[0].id).unwrap().unwrap();
     assert_eq!(whole.metadata.unwrap().biography.as_deref(), Some("bio"));
+}
+
+/// Reading the tags of a large share takes hours, listing it minutes.
+#[test]
+fn a_first_scan_lists_everything_by_name_before_it_reads_a_tag() {
+    let m = Music::new();
+    let share = m.tmp.path().join("share");
+    fs::create_dir(&share).unwrap();
+    std::os::unix::fs::symlink(&share, m.dir().join("nas")).unwrap();
+    for i in 0..700 {
+        m.track(&format!("nas/Artist {}/[1999] Album {i} [12345678]/01 - Name.flac", i % 90), "Tagged", "Tagged artist", "Tagged", 9);
+    }
+    let lib = m.open();
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    db.execute_batch("CREATE TABLE log(title, artist, album, date, track);
+        CREATE TRIGGER a AFTER INSERT ON song BEGIN INSERT INTO log VALUES(new.title, new.artist, new.album, new.date, new.track); END;
+        CREATE TRIGGER b AFTER UPDATE ON song BEGIN INSERT INTO log VALUES(new.title, new.artist, new.album, new.date, new.track); END;").unwrap();
+    assert_eq!(lib.scan().unwrap(), ScanReport { added: 700, ..Default::default() });
+    let written: Vec<[String; 2]> = db.prepare("SELECT title, concat_ws('/', artist, album, date, track) FROM log ORDER BY rowid").unwrap()
+        .query_map([], |r| Ok([r.get(0)?, r.get(1)?])).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(written.len(), 1400);
+    assert_eq!(written[0], ["Name", "Artist 0/Album 0/1999/1"]);
+    assert!(written[..700].iter().all(|w| w[0] == "Name") && written[700..].iter().all(|w| w[0] == "Tagged"));
+    assert_eq!(artist_names(&lib), ["Tagged artist"], "nothing of the guess is left");
+    assert!(all_albums(&lib).iter().all(|a| a.name == "Tagged"));
+    assert_eq!(lib.scan().unwrap(), ScanReport::default());
 }

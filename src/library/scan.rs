@@ -1,28 +1,37 @@
 //! Bringing the database in line with the music folder.
 //!
 //! One thread walks the folders, a few read tags, and the calling thread
-//! writes. The walk runs ahead and leaves its list in a file, so that it is soon
+//! writes. A new song is stored as soon as it is found, as what its name says;
+//! its tags follow. The first scan reads no tags before all songs are listed:
+//! that takes minutes, the tags of a large share take hours.
+//!
+//! The walk runs ahead and leaves its list in a file, so that it is soon
 //! known how much there is to do. Files are committed in batches, so songs show up while a long scan
 //! runs and an interrupted scan goes on where it stopped.
 
+use super::ahead::{self, Ahead, Listing};
 use super::tags::{self, Tags};
 use super::text::{album_folder, pack, stable_id};
-use super::{db, *};
+use super::{db, guess, *};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::io::{BufRead, BufReader, Write};
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
 /// Reading tags waits for the disk or the network more than for the CPU.
 const TAG_READERS: usize = 4;
+/// Folders listed at the same time, and at most in advance in one folder.
+const LISTERS: usize = 8;
+const AHEAD: usize = 32;
 const BATCH: usize = 500;
 const BATCH_TIME: Duration = Duration::from_secs(3);
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
+#[derive(Clone)]
 struct File {
     path: String,
     mtime: i64,
@@ -30,29 +39,51 @@ struct File {
     playable: bool,
 }
 
+enum Found {
+    /// New, and known by its name alone.
+    Listed(File, Tags),
+    /// None if it could not be read.
+    Read(File, Option<Tags>),
+}
+
 /// The files still to be read, in a file of their own: the walk is far ahead
 /// of the readers, and a few hundred thousand paths are a lot of memory.
-fn list(db: &Path) -> std::io::Result<(ListWriter, ListReader)> {
+///
+/// With `hold` the readers get nothing before [`ListWriter::release`].
+fn list(db: &Path, hold: bool) -> std::io::Result<(ListWriter, ListReader)> {
     let path = db::with_suffix(db, ".scan");
     let write = std::fs::File::create(&path)?;
     let read = std::fs::File::open(&path);
     // It goes with the last of the two that is closed, whatever happens.
     std::fs::remove_file(&path)?;
     let (added, waiting) = channel();
-    Ok((ListWriter { file: write, added }, ListReader { file: BufReader::new(read?), waiting }))
+    Ok((ListWriter { file: write, added, held: hold.then_some(0) }, ListReader { file: BufReader::new(read?), waiting }))
 }
 
 struct ListWriter {
     file: std::fs::File,
     /// One for each complete line.
     added: Sender<()>,
+    held: Option<u64>,
 }
 
 impl ListWriter {
     fn add(&mut self, f: &File) -> std::io::Result<()> {
         // A path has no line breaks, see [`Walk::folder`].
         self.file.write_all(format!("{} {} {} {}\n", f.mtime, f.size, u8::from(f.playable), f.path).as_bytes())?;
+        if let Some(held) = &mut self.held {
+            *held += 1;
+            return Ok(());
+        }
         self.added.send(()).map_err(|_| ErrorKind::BrokenPipe.into())
+    }
+
+    fn release(&mut self) {
+        for _ in 0..self.held.take().unwrap_or(0) {
+            if self.added.send(()).is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -84,6 +115,7 @@ struct Walk<'a> {
     root: &'a Path,
     db: &'a Connection,
     jobs: ListWriter,
+    results: SyncSender<std::io::Result<Found>>,
     seen: HashSet<i64>,
     /// Folders whose songs must be kept: we could not look inside.
     unavailable: Vec<String>,
@@ -91,6 +123,9 @@ struct Walk<'a> {
     mounts: HashSet<String>,
     /// The same as this scan finds it.
     mounted: HashSet<String>,
+    ahead: Ahead,
+    /// The links and mounts we are in; their names are not about music.
+    bases: Vec<String>,
     /// (device, inode) of the folders we are in, against links in a circle.
     inside: Vec<(u64, u64)>,
 }
@@ -99,21 +134,27 @@ fn mtime(m: &Metadata) -> i64 {
     m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec())
 }
 
-impl Walk<'_> {
-    /// Still the folder it was, and not what a lost disk left behind?
-    fn is_there(&self, rel: &str, key: (u64, u64)) -> bool {
-        std::fs::metadata(self.root.join(rel)).is_ok_and(|m| (m.dev(), m.ino()) == key)
-    }
+/// The protocol and our tables are made of lines.
+fn hidden(name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let name = name.as_bytes();
+    name.starts_with(b".") || name.iter().any(|b| [b'\n', 0x1f].contains(b))
+}
 
+impl Walk<'_> {
     /// `around` is the device of the folder this one is in.
-    fn folder(&mut self, rel: &str, meta: &Metadata, linked: bool, around: u64) -> Result<()> {
+    fn folder(&mut self, rel: &str, meta: &Metadata, linked: bool, around: u64, listing: Option<Receiver<Listing>>) -> Result<()> {
         let key = (meta.dev(), meta.ino());
         if self.inside.contains(&key) {
             return Ok(());
         }
         self.lib.progress(|p| p.folder(rel));
-        let entries = std::fs::read_dir(self.root.join(rel)).and_then(|d| d.collect::<std::io::Result<Vec<_>>>());
-        let mut entries = match entries {
+        // The walk goes on in order, so nobody else waits for an answer.
+        let Listing { entries, there } = match listing.map(|l| l.recv()) {
+            Some(Ok(listing)) => listing,
+            _ => ahead::list(&self.root.join(rel), meta),
+        };
+        let entries = match entries {
             Ok(e) => e,
             Err(e) => {
                 log::warn!("cannot read {rel}: {e}");
@@ -125,33 +166,47 @@ impl Walk<'_> {
         // mounted there. Not mounted, the folder is empty.
         let mounted = !linked && key.0 != around;
         let lost = !mounted && self.mounts.contains(rel);
-        if entries.is_empty() && (linked || lost || !self.is_there(rel, key)) {
+        if entries.is_empty() && (linked || lost || !there) {
             self.unavailable.push(rel.to_string());
         }
         if mounted || (lost && entries.is_empty()) {
             self.mounted.insert(rel.to_string());
         }
-        entries.sort_by_key(|e| e.file_name());
+        if linked || mounted {
+            self.bases.push(rel.to_string());
+        }
         self.inside.push(key);
-        for entry in entries {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                log::warn!("skipped, the name is not UTF-8: {}", entry.path().display());
-                continue;
-            };
-            // The protocol and our tables are made of lines.
-            if name.starts_with('.') || name.contains(['\n', '\u{1f}']) {
+        let mut folders: VecDeque<_> = entries.iter().enumerate()
+            .filter(|(_, e)| !hidden(&e.name))
+            .filter_map(|(i, e)| e.meta.as_ref().ok().filter(|m| m.is_dir()).map(|m| (i, self.root.join(rel).join(&e.name), m.clone())))
+            .collect();
+        let mut asked = VecDeque::new();
+        for (i, entry) in entries.into_iter().enumerate() {
+            if hidden(&entry.name) {
                 continue;
             }
+            let Some(name) = entry.name.to_str() else {
+                log::warn!("skipped, the name is not UTF-8: {}", self.root.join(rel).join(&entry.name).display());
+                continue;
+            };
             let path = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
-            let linked = entry.file_type().is_ok_and(|t| t.is_symlink());
-            match std::fs::metadata(entry.path()) {
-                Ok(m) if m.is_dir() => self.folder(&path, &m, linked, key.0)?,
+            match entry.meta {
+                Ok(m) if m.is_dir() => {
+                    // A few at a time, or a folder of ten thousand albums
+                    // would have all of its files in memory.
+                    if asked.is_empty() {
+                        let next: Vec<_> = folders.drain(..folders.len().min(AHEAD)).collect();
+                        let (numbers, next): (Vec<_>, Vec<_>) = next.into_iter().map(|(i, path, m)| (i, (path, m))).unzip();
+                        asked = numbers.into_iter().zip(self.ahead.ask(next)).collect();
+                    }
+                    let listing = asked.pop_front().filter(|(number, _)| *number == i).map(|(_, l)| l);
+                    self.folder(&path, &m, entry.linked, key.0, listing)?;
+                }
                 Ok(m) if m.is_file() => self.file(path, &m)?,
                 Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound && !linked => {
+                Err(e) if e.kind() == ErrorKind::NotFound && !entry.linked => {
                     // Deleted just now, or everything around it is gone.
-                    if !self.is_there(rel, key) {
+                    if !there {
                         self.unavailable.push(rel.to_string());
                         break;
                     }
@@ -160,6 +215,9 @@ impl Walk<'_> {
             }
         }
         self.inside.pop();
+        if linked || mounted {
+            self.bases.pop();
+        }
         Ok(())
     }
 
@@ -170,6 +228,7 @@ impl Walk<'_> {
             .prepare_cached("SELECT id, mtime, size, playable FROM song WHERE path = ?")?
             .query_row([&file.path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .optional()?;
+        let new = known.is_none();
         if let Some((id, mtime, size, was_playable)) = known {
             self.seen.insert(id);
             if (mtime, size, was_playable) == (file.mtime, file.size, playable) {
@@ -178,6 +237,11 @@ impl Walk<'_> {
             }
         }
         self.lib.progress(|p| p.found(Instant::now(), true));
+        if new {
+            let base = self.bases.last().map_or("", |b| b.as_str());
+            let guess = guess::guess(&file.path, base);
+            self.results.send(Ok(Found::Listed(file.clone(), guess))).map_err(|_| std::io::Error::from(ErrorKind::BrokenPipe))?;
+        }
         // The readers stop before the walk only when the writer failed, which
         // has the error. This one just ends the walk.
         Ok(self.jobs.add(&file)?)
@@ -187,10 +251,14 @@ impl Walk<'_> {
 /// The id of a song, whether it is new, and the albums it left and joined.
 type Stored = (i64, bool, [Option<i64>; 2]);
 
-/// Store one file. Without tags the file could not be read: a song we know
-/// stays as it is, a new one is listed, and the next scan tries both again.
-fn store(conn: &Connection, f: &File, t: Option<&Tags>) -> rusqlite::Result<Option<Stored>> {
-    let unread = t.is_none();
+/// Store one file. If its tags were not read, a song we know stays as it is, a
+/// new one is listed, and the next scan tries both again.
+fn store(conn: &Connection, found: &Found) -> rusqlite::Result<Option<Stored>> {
+    let (f, t, unread) = match found {
+        Found::Listed(f, guess) => (f, Some(guess), true),
+        Found::Read(f, tags) => (f, tags.as_ref(), tags.is_none()),
+    };
+    let nameless = t.is_none();
     let size = if unread { -1 } else { f.size };
     let nothing = Tags::default();
     let t = t.unwrap_or(&nothing);
@@ -206,7 +274,7 @@ fn store(conn: &Connection, f: &File, t: Option<&Tags>) -> rusqlite::Result<Opti
     let artist = pack(&t.artists);
     let album_id = match &t.album {
         Some(album) => Some(stable_id(&[&album_artist, album, folder])),
-        None if unread => None,
+        None if nameless => None,
         // Loose songs are kept together by artist.
         None => Some(stable_id(&[if album_artist.is_empty() { &artist } else { &album_artist }, "", folder])),
     };
@@ -307,19 +375,22 @@ impl Library {
         let around = std::fs::canonicalize(root)?.parent().and_then(|p| std::fs::metadata(p).ok()).map_or(root_meta.dev(), |m| m.dev());
 
         let mounts = reader.prepare("SELECT path FROM mount")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        let (jobs, job_queue) = list(&self.config.db)?;
-        let (results, result_queue) = sync_channel::<std::io::Result<(File, Option<Tags>)>>(256);
+        let (jobs, job_queue) = list(&self.config.db, known.is_none())?;
+        let (results, result_queue) = sync_channel::<std::io::Result<Found>>(256);
         // Shared by the readers alone: once they are gone, so is the list, and
         // a walk that still adds to it ends.
         let job_queue = std::sync::Arc::new(Mutex::new(job_queue));
         let mut report = ScanReport::default();
 
         let (seen, unavailable, mounted) = std::thread::scope(|s| {
+            let ahead = Ahead::start(s, LISTERS);
+            let listed = results.clone();
             let walk = s.spawn(move || {
                 let mut w = Walk {
-                    lib: self, root, db: &reader, jobs, seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
+                    lib: self, root, db: &reader, jobs, results: listed, ahead, bases: vec![], seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
                 };
-                w.folder("", &root_meta, linked, around)?;
+                w.folder("", &root_meta, linked, around, None)?;
+                w.jobs.release();
                 self.progress(|p| p.counted(Instant::now()));
                 Ok::<_, Error>((w.seen, w.unavailable, w.mounted))
             });
@@ -332,7 +403,7 @@ impl Library {
                         self.progress(|p| p.begin(&file.path));
                         let tags = tags::read(&root.join(&file.path));
                         self.progress(|p| p.end(Instant::now(), &file.path, tags.as_ref().map(|t| song(&file.path, t))));
-                        (file, tags)
+                        Found::Read(file, tags)
                     });
                     if results.send(result).is_err() {
                         break;
@@ -343,7 +414,7 @@ impl Library {
             // Owned here, so that a failed write ends the readers and the walk.
             let result_queue = result_queue;
 
-            let mut new_ids = Vec::new();
+            let mut new_ids = HashSet::new();
             let mut open = true;
             let mut told = Instant::now();
             while open {
@@ -369,11 +440,12 @@ impl Library {
                 }
                 self.write(|tx| {
                     let mut albums = HashSet::new();
-                    for (file, tags) in &batch {
-                        let Some((id, new, touched)) = store(tx, file, tags.as_ref())? else { continue };
+                    for found in &batch {
+                        let Some((id, new, touched)) = store(tx, found)? else { continue };
                         albums.extend(touched.into_iter().flatten());
-                        new_ids.push(id);
-                        if new { report.added += 1 } else { report.updated += 1 }
+                        if new_ids.insert(id) {
+                            if new { report.added += 1 } else { report.updated += 1 }
+                        }
                     }
                     self.refresh(tx, albums)
                 })?;
