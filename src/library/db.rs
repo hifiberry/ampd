@@ -108,7 +108,9 @@ fn open_writer(path: &Path) -> rusqlite::Result<Option<Connection>> {
         return Ok(None);
     }
     conn.execute_batch("CREATE TABLE IF NOT EXISTS setting(name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS folder(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL) WITHOUT ROWID;")?;
+        CREATE TABLE IF NOT EXISTS leaf(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, songs INTEGER NOT NULL) WITHOUT ROWID;
+        -- The songs still to be read. Every scan asks for them, and the song table is large.
+        CREATE INDEX IF NOT EXISTS song_unread ON song(path) WHERE size = -1;")?;
     Ok(Some(conn))
 }
 
@@ -160,9 +162,16 @@ pub fn known_files(conn: &Connection) -> rusqlite::Result<Option<u64>> {
         .optional().map(|n| n.map(|n| n as u64))
 }
 
+/// A folder without others in it, as the last scan found it.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Leaf {
+    pub mtime: i64,
+    pub songs: u64,
+}
+
 /// The folders that need no look inside while their time stays the same. What
 /// counts as music may differ in another version, so it looks at all of them.
-pub fn known_folders(conn: &Connection) -> rusqlite::Result<HashMap<String, i64>> {
+pub fn known_folders(conn: &Connection) -> rusqlite::Result<HashMap<String, Leaf>> {
     let by: Option<String> = conn.query_row("SELECT value FROM setting WHERE name = 'folders_by'", [], |r| r.get(0)).optional()?;
     if by.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
         return Ok(HashMap::new());
@@ -171,17 +180,17 @@ pub fn known_folders(conn: &Connection) -> rusqlite::Result<HashMap<String, i64>
     let unread: HashSet<String> = conn.prepare("SELECT path FROM song WHERE size = -1")?
         .query_map([], |r| Ok(dir_of(r.get_ref(0)?.as_str()?).to_string()))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut known: HashMap<String, i64> = conn.prepare("SELECT path, mtime FROM folder")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut known: HashMap<String, Leaf> = conn.prepare("SELECT path, mtime, songs FROM leaf")?
+        .query_map([], |r| Ok((r.get(0)?, Leaf { mtime: r.get(1)?, songs: r.get::<_, i64>(2)? as u64 })))?.collect::<rusqlite::Result<_>>()?;
     known.retain(|path, _| !unread.contains(path));
     Ok(known)
 }
 
-pub fn set_known_folders(conn: &Connection, folders: &HashMap<String, i64>) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM folder", [])?;
-    let mut add = conn.prepare("INSERT INTO folder VALUES(?, ?)")?;
-    for folder in folders {
-        add.execute(folder)?;
+pub fn set_known_folders(conn: &Connection, folders: &HashMap<String, Leaf>) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM leaf", [])?;
+    let mut add = conn.prepare("INSERT INTO leaf VALUES(?, ?, ?)")?;
+    for (path, leaf) in folders {
+        add.execute((path, leaf.mtime, leaf.songs as i64))?;
     }
     conn.execute("INSERT OR REPLACE INTO setting VALUES('folders_by', ?)", [env!("CARGO_PKG_VERSION")]).map(drop)
 }
@@ -203,6 +212,23 @@ pub fn forget_checked(conn: &Connection) -> rusqlite::Result<()> {
 
 pub fn set_known_files(conn: &Connection, files: u64) -> rusqlite::Result<()> {
     conn.execute("INSERT OR REPLACE INTO setting VALUES('files', ?)", [files.to_string()]).map(drop)
+}
+
+/// How many songs there are. Counting them reads megabytes, which takes long
+/// while a slow disk is busy, so the number is kept between scans.
+pub fn count_songs(conn: &Connection) -> rusqlite::Result<u64> {
+    let kept = conn.query_row("SELECT CAST(value AS INTEGER) FROM setting WHERE name = 'songs'", [], |r| r.get::<_, i64>(0)).optional()?;
+    kept.map_or_else(|| conn.query_row("SELECT count(*) FROM song", [], |r| r.get::<_, i64>(0)), Ok).map(|n| n as u64)
+}
+
+/// To be called with every change of the number.
+pub fn forget_song_count(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM setting WHERE name = 'songs'", []).map(drop)
+}
+
+pub fn keep_song_count(conn: &Connection) -> rusqlite::Result<()> {
+    let songs = count_songs(conn)?;
+    conn.execute("INSERT OR REPLACE INTO setting VALUES('songs', ?)", [songs.to_string()]).map(drop)
 }
 
 /// The album of the songs that name none.

@@ -133,7 +133,7 @@ impl Library {
             Ok(Status {
                 albums: count("album")? as u64,
                 artists: count("artist")? as u64,
-                tracks: count("song")? as u64,
+                tracks: db::count_songs(conn)?,
                 scanning: self.is_scanning(),
                 version,
                 generation,

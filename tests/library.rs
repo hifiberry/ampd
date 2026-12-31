@@ -947,7 +947,7 @@ fn a_check_that_finds_a_lot_becomes_a_scan() {
     let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
     use std::os::unix::fs::MetadataExt;
     let meta = fs::metadata(m.dir().join("a/1")).unwrap();
-    db.execute("UPDATE folder SET mtime = ? WHERE path = 'a/1'", [meta.mtime() * 1_000_000_000 + meta.mtime_nsec()]).unwrap();
+    db.execute("UPDATE leaf SET mtime = ? WHERE path = 'a/1'", [meta.mtime() * 1_000_000_000 + meta.mtime_nsec()]).unwrap();
     let mut rx = lib.subscribe();
     lib.request_scan();
     for _ in 0..2 {
@@ -955,4 +955,64 @@ fn a_check_that_finds_a_lot_becomes_a_scan() {
         wait_for(&mut rx, |e| matches!(e, Event::Scan(s) if !s.running));
     }
     assert_eq!(lib.status().unwrap().tracks, 602);
+}
+
+/// The start asks for songs still to be read. On a slow disk a look at every
+/// song takes a minute.
+#[test]
+fn a_start_does_not_read_the_whole_song_table() {
+    let m = Music::new();
+    let path = m.tmp.path().join("library.db");
+    drop(m.open());
+    // As a version without the index left it.
+    rusqlite::Connection::open(&path).unwrap().execute_batch("DROP INDEX IF EXISTS song_unread").unwrap();
+    drop(m.open());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let plan: String = db.query_row("EXPLAIN QUERY PLAN SELECT path FROM song WHERE size = -1", [], |r| r.get(3)).unwrap();
+    assert!(plan.contains("song_unread"), "{plan}");
+}
+
+/// Reading the songs of a large library takes a minute after a boot, so they
+/// are left alone where nothing has changed.
+#[test]
+fn a_quick_scan_does_not_ask_for_the_songs_of_folders_it_passes_over() {
+    let (m, lib) = settled();
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    // Asked for the songs in a/1, the database would have none.
+    db.execute("UPDATE song SET path = 'moved' WHERE path = 'a/1/x.flac'", []).unwrap();
+    assert_eq!(lib.quick_scan().unwrap(), ScanReport::default());
+    assert_eq!(lib.scan().unwrap(), ScanReport { added: 1, removed: 1, ..Default::default() });
+}
+
+#[test]
+fn a_quick_scan_that_removes_a_song_keeps_those_it_passes_over() {
+    let (m, lib) = settled();
+    fs::remove_file(m.dir().join("a/2/x.flac")).unwrap();
+    assert_eq!(lib.quick_scan().unwrap(), ScanReport { removed: 1, ..Default::default() });
+    assert_eq!(titles(&lib), ["a/1/x.flac old"]);
+    assert_eq!(lib.status().unwrap().tracks, 1);
+}
+
+/// Clients ask for the status when they connect, which may be during a boot.
+#[test]
+fn the_status_does_not_count_the_songs_again() {
+    let (m, lib) = settled();
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    assert_eq!(db.query_row("SELECT value FROM setting WHERE name = 'songs'", [], |r| r.get::<_, String>(0)).unwrap(), "2");
+    db.execute("UPDATE setting SET value = '77' WHERE name = 'songs'", []).unwrap();
+    assert_eq!(lib.status().unwrap().tracks, 77);
+    m.track("a/1/y.flac", "1", "a", "new", 2);
+    lib.quick_scan().unwrap();
+    assert_eq!(lib.status().unwrap().tracks, 3);
+}
+
+/// If the number of songs should ever be wrong, a full scan puts it right.
+#[test]
+fn a_full_scan_does_not_rely_on_the_number_of_songs() {
+    let (m, lib) = settled();
+    let db = rusqlite::Connection::open(m.tmp.path().join("library.db")).unwrap();
+    db.execute("UPDATE setting SET value = '1' WHERE name = 'songs'", []).unwrap();
+    fs::remove_file(m.dir().join("a/2/x.flac")).unwrap();
+    assert_eq!(lib.scan().unwrap().removed, 1);
+    assert_eq!(lib.status().unwrap().tracks, 1);
 }

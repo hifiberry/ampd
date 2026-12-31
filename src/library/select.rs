@@ -331,7 +331,7 @@ impl Library {
 
     /// Read every file again with the next scan, changed or not.
     pub fn forget_times(&self) -> Result<()> {
-        self.writer().execute_batch("BEGIN IMMEDIATE; UPDATE song SET size = -1; DELETE FROM folder; COMMIT")?;
+        self.writer().execute_batch("BEGIN IMMEDIATE; UPDATE song SET size = -1; DELETE FROM leaf; COMMIT")?;
         Ok(())
     }
 }

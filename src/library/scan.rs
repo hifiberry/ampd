@@ -12,7 +12,7 @@
 use super::ahead::{self, Ahead, Entry, Listing};
 use super::tags::{self, Tags};
 use super::text::{album_folder, pack, stable_id};
-use super::{db, guess, *};
+use super::{db::{self, Leaf}, guess, *};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::Metadata;
@@ -130,12 +130,15 @@ struct Walk<'a> {
     new: usize,
     check: bool,
     /// Folders that need no look inside if their time is this one.
-    trusted: HashMap<String, i64>,
+    trusted: HashMap<String, Leaf>,
     /// The same for the next scan. Only folders without others in them: the
     /// time of a folder says nothing about what is further below.
-    folders: HashMap<String, i64>,
-    /// How many folders were passed over.
-    passed: usize,
+    folders: HashMap<String, Leaf>,
+    /// The folders passed over, and how many songs are in them.
+    passed: HashSet<String>,
+    passed_songs: u64,
+    /// How many songs were found, in the folders looked into.
+    songs: u64,
     /// By device, see `keeps_times`.
     kept: HashMap<u64, bool>,
     /// How many files must be read.
@@ -238,14 +241,13 @@ impl Walk<'_> {
         self.inside.push(key);
         // A link can lead elsewhere tomorrow without a change here.
         let simple = |e: &Entry| hidden(&e.name) || (!e.linked && e.meta.as_ref().is_ok_and(|m| !m.is_dir() && is_settled(mtime(m))));
-        if !linked && !mounted && !lost && there && self.keeps_times(key.0) && is_settled(mtime(&now)) && entries.iter().all(simple) {
-            self.folders.insert(rel.to_string(), mtime(&now));
-        }
+        let leaf = !linked && !mounted && !lost && there && self.keeps_times(key.0) && is_settled(mtime(&now)) && entries.iter().all(simple);
+        let songs = self.songs;
         // Another disk is always looked into: it may be another one today.
         let unchanged: Vec<bool> = entries.iter().map(|e| {
             let Some(name) = e.name.to_str().filter(|_| !self.trusted.is_empty() && !e.linked) else { return false };
             let path = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
-            e.meta.as_ref().is_ok_and(|m| m.is_dir() && m.dev() == key.0 && self.trusted.get(&path) == Some(&mtime(m)))
+            e.meta.as_ref().is_ok_and(|m| m.is_dir() && m.dev() == key.0 && self.trusted.get(&path).is_some_and(|leaf| leaf.mtime == mtime(m)))
                 && !self.mounts.contains(&path)
         }).collect();
         let mut folders: VecDeque<_> = entries.iter().enumerate()
@@ -263,7 +265,7 @@ impl Walk<'_> {
             };
             let path = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
             match entry.meta {
-                Ok(m) if unchanged[i] => self.pass(path, mtime(&m))?,
+                Ok(_) if unchanged[i] => self.pass(path),
                 Ok(m) if m.is_dir() => {
                     // A few at a time, or a folder of ten thousand albums
                     // would have all of its files in memory.
@@ -282,6 +284,9 @@ impl Walk<'_> {
                 Err(_) => self.unavailable.push(path),
             }
         }
+        if leaf {
+            self.folders.insert(rel.to_string(), Leaf { mtime: mtime(&now), songs: self.songs - songs });
+        }
         self.inside.pop();
         if linked || mounted {
             self.bases.pop();
@@ -298,23 +303,19 @@ impl Walk<'_> {
         })
     }
 
-    /// A folder with the same files as the last time.
-    fn pass(&mut self, path: String, mtime: i64) -> Result<()> {
-        let before = self.seen.len();
-        // From "path/" up to what follows it in the order of the index.
-        let mut songs = self.db.prepare_cached("SELECT id FROM song WHERE path > ?1 || '/' AND path < ?1 || '0'")?;
-        for id in songs.query_map([&path], |r| r.get(0))? {
-            self.seen.insert(id?);
-        }
-        let files = self.seen.len() - before;
-        self.lib.progress(|p| p.passed(Instant::now(), files));
-        self.folders.insert(path, mtime);
-        self.passed += 1;
-        Ok(())
+    /// A folder with the same files as the last time. Its songs are not looked
+    /// up: after a boot, those of a whole library take a slow disk a minute.
+    fn pass(&mut self, path: String) {
+        let leaf = self.trusted[&path];
+        self.lib.progress(|p| p.passed(Instant::now(), leaf.songs));
+        self.folders.insert(path.clone(), leaf);
+        self.passed.insert(path);
+        self.passed_songs += leaf.songs;
     }
 
     fn file(&mut self, path: String, meta: &Metadata) -> Result<()> {
         let Some(playable) = tags::music(Path::new(&path)) else { return Ok(()) };
+        self.songs += 1;
         let file = File { mtime: mtime(meta), size: meta.size() as i64, playable, path };
         let known: Option<(i64, i64, i64, bool)> = self.db
             .prepare_cached("SELECT id, mtime, size, playable FROM song WHERE path = ?")?
@@ -520,13 +521,13 @@ impl Library {
             let listed = results.clone();
             let walk = s.spawn(move || {
                 let mut w = Walk {
-                    lib: self, root, db: &reader, jobs, results: listed, new: 0, check, trusted, folders: HashMap::new(), passed: 0, kept: HashMap::new(), to_read: 0, ahead, bases: vec![], seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
+                    lib: self, root, db: &reader, jobs, results: listed, new: 0, check, trusted, folders: HashMap::new(), passed: HashSet::new(), passed_songs: 0, songs: 0, kept: HashMap::new(), to_read: 0, ahead, bases: vec![], seen: HashSet::new(), unavailable: vec![], mounts, mounted: HashSet::new(), inside: vec![],
                 };
                 w.folder("", &root_meta, linked, around, None)?;
                 // If nobody listens, the writer failed and has the error.
                 let _ = w.results.send(Ok(Found::End));
                 w.jobs.release();
-                Ok::<_, Error>((w.seen, w.unavailable, w.mounted, w.folders, w.passed))
+                Ok::<_, Error>((w.seen, w.unavailable, w.mounted, w.folders, w.passed, w.passed_songs))
             });
             for _ in 0..TAG_READERS {
                 let (job_queue, results) = (job_queue.clone(), results.clone());
@@ -589,6 +590,7 @@ impl Library {
                 }
                 if !batch.is_empty() {
                     self.write(|tx| {
+                        db::forget_song_count(tx)?;
                         let mut albums = HashSet::new();
                         for found in &batch {
                             let Some((id, new, touched)) = store(tx, found)? else { continue };
@@ -607,31 +609,42 @@ impl Library {
                     shown = None;
                 }
             }
-            let (mut seen, unavailable, mounted, folders, passed) = walk.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+            let (mut seen, unavailable, mounted, folders, passed, passed_songs) = walk.join().unwrap_or_else(|p| std::panic::resume_unwind(p))?;
             seen.extend(new_ids);
-            Ok::<_, Error>((seen, unavailable, mounted, folders, passed))
+            Ok::<_, Error>((seen, unavailable, mounted, folders, passed, passed_songs))
         });
         // The threads end one after the other, with an error or without.
         if check && self.interrupt.load(Ordering::SeqCst) {
             return Err(Error::Interrupted);
         }
-        let (seen, unavailable, mounted, mut folders, passed) = walked?;
+        let (seen, unavailable, mounted, mut folders, passed, passed_songs) = walked?;
 
         // A share that is away now has not changed, as far as we know.
-        for (path, mtime) in known_folders {
-            if unavailable.iter().any(|dir| is_under(&path, dir)) {
-                folders.entry(path).or_insert(mtime);
+        for (path, leaf) in &known_folders {
+            if unavailable.iter().any(|dir| is_under(path, dir)) {
+                folders.entry(path.clone()).or_insert(*leaf);
             }
         }
         folders.retain(|path, _| !unread.contains(path));
-        self.remove_missing(&seen, unavailable, &mut report)?;
+        // To find the missing songs, all of them are read. None is missing if
+        // the numbers say so; a scan that passes over nothing does not rely on
+        // that.
+        let complete = !passed.is_empty()
+            && self.read(|conn| Ok(db::count_songs(conn)?))? == seen.len() as u64 + passed_songs;
+        if !complete {
+            self.remove_missing(&seen, &passed, unavailable, &mut report)?;
+        }
+        let passed = passed.len();
         let mut writer = self.writer();
         let tx = writer.transaction()?;
         tx.execute("DELETE FROM mount", [])?;
         for path in &mounted {
             tx.execute("INSERT INTO mount VALUES(?)", [path])?;
         }
-        db::set_known_folders(&tx, &folders)?;
+        if folders != known_folders {
+            db::set_known_folders(&tx, &folders)?;
+        }
+        db::keep_song_count(&tx)?;
         // Not if a share with songs was away.
         if passed == 0 && report.unavailable.is_empty() {
             db::set_checked(&tx, unix(std::time::SystemTime::now()))?;
@@ -646,7 +659,7 @@ impl Library {
         Ok((report, passed))
     }
 
-    fn remove_missing(&self, seen: &HashSet<i64>, unavailable: Vec<String>, report: &mut ScanReport) -> Result<()> {
+    fn remove_missing(&self, seen: &HashSet<i64>, passed: &HashSet<String>, unavailable: Vec<String>, report: &mut ScanReport) -> Result<()> {
         let mut gone: Vec<(i64, Option<i64>)> = Vec::new();
         let mut kept = vec![false; unavailable.len()];
         self.read(|conn| {
@@ -658,6 +671,9 @@ impl Library {
                     continue;
                 }
                 let path = r.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                if passed.contains(db::dir_of(path)) {
+                    continue;
+                }
                 match unavailable.iter().position(|dir| is_under(path, dir)) {
                     Some(i) => kept[i] = true,
                     None => gone.push((id, r.get(2)?)),
@@ -667,6 +683,7 @@ impl Library {
         })?;
         for batch in gone.chunks(BATCH) {
             self.write(|tx| {
+                db::forget_song_count(tx)?;
                 for (id, _) in batch {
                     tx.prepare_cached("DELETE FROM song WHERE id = ?")?.execute([id])?;
                     tx.prepare_cached("DELETE FROM song_fts WHERE rowid = ?")?.execute([id])?;

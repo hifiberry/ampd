@@ -48,8 +48,8 @@ impl Progress {
     }
 
     /// The files of a folder that did not change.
-    pub fn passed(&mut self, now: Instant, files: usize) {
-        self.found += files as u64;
+    pub fn passed(&mut self, now: Instant, files: u64) {
+        self.found += files;
         self.sample(now);
     }
 
