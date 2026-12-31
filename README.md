@@ -55,7 +55,20 @@ speed.
 200,000 songs, 16,667 albums, on four cores of a workstation: 23 MB of memory
 at most during the first scan, 15 MB when started again, all albums as JSON in
 16 ms, a search in 3 ms. The files were generated and hold tags but no audio,
-so scan times say nothing about real music. Not yet measured on a Raspberry Pi.
+so scan times say nothing about real music.
+
+A Raspberry Pi 4 with 205,825 songs on a network share, started from a USB
+stick:
+
+| | Time |
+|---|---|
+| First scan: all songs listed by the names of their files | 10 min |
+| First scan: all tags read | 4 h 41 min |
+| Scan after a start, nothing changed | 13 s |
+| Scan that looks into every folder | 5 to 9 min |
+
+It used 20 to 41 MB of memory. Over a network, reading tags takes as long as
+the server takes to open a file.
 
 Over the MPD protocol, the way audiocontrol reads everything (windows of 5,000
 songs) takes 1.35 s for the same library, with 29 MB of memory at most.

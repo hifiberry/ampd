@@ -28,8 +28,18 @@ needs the layout of MPD's sticker database, read from a real file.
 The package announces ampd with the host name, through a file for Avahi, and
 also while ampd is stopped. MPD's package announces the pretty host name.
 
+## Dolby Atmos files
+
+Music shops sell them as E-AC-3 in `.m4a`. ampd has no decoder for it: such a
+song is in the library, playing it is an error, and the next one is played. In
+a library of 205,825 songs it was about 4,200. The crate `filmcraft-ac3` 0.9.0
+(MIT or Apache-2.0, needs Rust 1.95) decoded two of them without an error; the
+difference to FFmpeg was at least 30 dB below the sound in every channel. The
+format has decoders fill in random noise, so they never match exactly. It gives
+the 5.1 mix without the height effects. Missing: the decision to use it, its
+place in `src/decode/mp4.rs`, a test file.
+
 ## Before the package replaces hifiberry-mpd
 
-Try it on a device: sound, volume with the hardware mixer, a network share.
 The script that checks the images of hifiberry-os asks for `hifiberry-mpd` by
 name.
