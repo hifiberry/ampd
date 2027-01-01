@@ -841,6 +841,8 @@ const DECODERS: &[(&str, &[&str], &[&str])] = &[
     ("vorbis", &["ogg", "oga"], &["audio/ogg", "audio/vorbis"]),
     ("opus", &["opus"], &["audio/opus"]),
     ("pcm", &["wav", "aif", "aiff"], &["audio/wav", "audio/aiff"]),
+    ("dsf", &["dsf"], &["audio/x-dsf"]),
+    ("dff", &["dff"], &["audio/x-dff"]),
 ];
 
 /// Only the network: a file outside the library is nobody's business.
@@ -876,13 +878,23 @@ fn folders(last: &mut String, path: &str, base: &str, out: &mut Out) {
     *last = folder.to_string();
 }
 
+/// Of a file, as MPD writes it.
+fn format_name(rate: u32, bits: Option<u32>, channels: u32) -> String {
+    match bits {
+        Some(1) if rate.is_multiple_of(44_100) => format!("dsd{}:{channels}", rate / 44_100),
+        // Counted in bytes.
+        Some(1) => format!("{}:dsd:{channels}", rate / 8),
+        Some(bits) => format!("{rate}:{bits}:{channels}"),
+        // Lossy formats have no bits: MPD calls their samples floating point.
+        None => format!("{rate}:f:{channels}"),
+    }
+}
+
 fn song(t: &Track, client: &Client, out: &mut Out) {
     out.pair("file", &t.path);
     out.pair("Last-Modified", iso(t.modified));
     if let (Some(rate), Some(channels)) = (t.sample_rate, t.channels) {
-        // Lossy formats have no bits: MPD calls their samples floating point.
-        let bits = t.bits.map_or("f".into(), |b| b.to_string());
-        out.pair("Format", format!("{rate}:{bits}:{channels}"));
+        out.pair("Format", format_name(rate, t.bits, channels));
     }
     let one = |v: &Option<String>| v.iter().cloned().collect::<Vec<_>>();
     let number = |v: Option<u32>| v.iter().map(u32::to_string).collect::<Vec<_>>();
@@ -931,4 +943,17 @@ fn tag_types(args: &[String], client: &mut Client, out: &mut Out) -> Result<()> 
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_read_as_mpd_writes_them() {
+        for (rate, bits, wanted) in [(44_100, Some(16), "44100:16:2"), (44_100, None, "44100:f:2"), (2_822_400, Some(1), "dsd64:2"),
+            (11_289_600, Some(1), "dsd256:2"), (3_072_000, Some(1), "384000:dsd:2")] {
+            assert_eq!(format_name(rate, bits, 2), wanted);
+        }
+    }
 }

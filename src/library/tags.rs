@@ -7,9 +7,9 @@ use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
 use std::path::Path;
 
-const PLAYABLE: &[&str] = &["flac", "mp3", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac", "wav", "wave", "aif", "aiff"];
+const PLAYABLE: &[&str] = &["flac", "mp3", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac", "wav", "wave", "aif", "aiff", "dsf", "dff"];
 /// Listed so that they do not silently disappear.
-const KNOWN: &[&str] = &["wma", "ape", "wv", "dsf", "dff", "mpc"];
+const KNOWN: &[&str] = &["wma", "ape", "wv", "mpc"];
 
 /// None if the file is not music, else whether ampd can play it.
 pub fn music(path: &Path) -> Option<bool> {

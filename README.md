@@ -11,6 +11,8 @@ Works today:
 - gapless playback of local FLAC, MP3, AAC, ALAC, Vorbis, Opus, WAV and AIFF
   files through ALSA, and of AC-3 and E-AC-3 in MP4. Dolby Atmos plays as the
   5.1 mix in the file, without the height effects
+- DSD from DSF and DFF files, turned into PCM with 176.4 or 192 kHz. Not DST,
+  the compressed kind of DFF
 - radio and files over HTTP and HTTPS: MP3, AAC and HE-AAC, Ogg (Vorbis, Opus,
   FLAC), HLS, M3U and PLS playlists, station names and titles. A lost station
   is called again
