@@ -20,8 +20,13 @@ if [ "$1" = configure ] && [ -d /run/systemd/system ] && [ -f /etc/hifiberry.use
     user=$(grep -vE '^[[:space:]]*(#|$)' /etc/hifiberry.user | head -1 | tr -d '[:space:]')
     if [ -n "$user" ] && [ -d "/run/user/$(id -u "$user" 2>/dev/null || echo none)" ]; then
         systemctl --user -M "$user@" daemon-reload || true
-        systemctl --user -M "$user@" try-restart ampd.service || true
+        if [ -e /run/hifiberry-ampd.start ]; then
+            systemctl --user -M "$user@" start ampd.service || true
+        else
+            systemctl --user -M "$user@" try-restart ampd.service || true
+        fi
     fi
+    rm -f /run/hifiberry-ampd.start
 fi
 
 # audiocontrol reads the library either from ampd or over the MPD protocol, and

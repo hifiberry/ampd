@@ -9,7 +9,8 @@ Rules-Requires-Root: no
 Package: hifiberry-ampd
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Recommends: hifiberry-configurator, mpc
+Recommends: hifiberry-configurator
+Suggests: mpc
 Provides: mpd
 Conflicts: mpd, hifiberry-mpd
 Replaces: mpd, hifiberry-mpd

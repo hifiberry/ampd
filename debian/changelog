@@ -1,3 +1,14 @@
+hifiberry-ampd (0.1.1) trixie; urgency=medium
+
+  * Removing the package stops ampd. It went on running, and hifiberry-mpd
+    could not start because the port was taken.
+  * Installing the package stops a running MPD and starts ampd. Where ampd had
+    been installed before, MPD went on and ampd did not start.
+  * mpc is only suggested. Debian's package of it holds the same file as
+    hifiberry-mpd, so going back to hifiberry-mpd failed.
+
+ -- HiFiBerry <support@hifiberry.com>  Fri, 01 Jan 2027 10:33:10 +0000
+
 hifiberry-ampd (0.1.0) trixie; urgency=medium
 
   * First package: library, player, radio and the MPD protocol.

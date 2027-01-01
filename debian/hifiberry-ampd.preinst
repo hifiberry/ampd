@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+# MPD runs on after its package is gone. It is stopped here, while systemd
+# still knows it by its own unit: that name leads to ampd afterwards, and where
+# ampd was installed before, systemd loses MPD over it and never stops it.
+# The mark tells postinst that there was a player to go on with.
+if [ "$1" = install ] && [ -d /run/systemd/system ] && [ -f /etc/hifiberry.user ]; then
+    user=$(grep -vE '^[[:space:]]*(#|$)' /etc/hifiberry.user | head -1 | tr -d '[:space:]')
+    if [ -n "$user" ] && [ -d "/run/user/$(id -u "$user" 2>/dev/null || echo none)" ] &&
+        systemctl --user -M "$user@" --quiet is-active mpd.service; then
+        systemctl --user -M "$user@" stop mpd.service && touch /run/hifiberry-ampd.start
+    fi
+fi
+
+#DEBHELPER#
