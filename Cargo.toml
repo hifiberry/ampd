@@ -44,4 +44,6 @@ alsa-output = ["dep:alsa"]
 [profile.release]
 lto = "thin"
 codegen-units = 4
-strip = true
+# Not "strip": GNU ld leaves out a fix for the processor of the Raspberry Pi 3
+# then, see packaging/check-a53. The package is stripped later.
+strip = false

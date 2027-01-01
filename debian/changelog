@@ -2,6 +2,9 @@ hifiberry-ampd (0.2.0) trixie; urgency=medium
 
   * Play DSD from DSF and DFF files, turned into PCM with 176.4 or 192 kHz.
     The library is scanned anew once, for the files that could not be played.
+  * Do not crash on a Raspberry Pi 3. The linker left out a fix for an error of
+    its processor (Cortex-A53, erratum 843419), so some builds could read from
+    wrong addresses. The build now checks for it.
 
  -- HiFiBerry <support@hifiberry.com>  Fri, 01 Jan 2027 11:00:37 +0000
 

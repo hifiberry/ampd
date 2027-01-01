@@ -15,6 +15,9 @@ override_dh_auto_clean:
 
 override_dh_auto_build:
 	cargo build --release --locked --features alsa-output --target $(RUST_TYPE)
+ifeq ($(DEB_HOST_ARCH),arm64)
+	$(DEB_HOST_GNU_TYPE)-objdump -d --no-show-raw-insn $(CARGO_TARGET_DIR)/$(RUST_TYPE)/release/ampd | packaging/check-a53
+endif
 
 # The test suite runs before packaging, on the machine that builds.
 override_dh_auto_test:
