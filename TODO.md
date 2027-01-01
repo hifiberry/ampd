@@ -34,7 +34,3 @@ also while ampd is stopped. MPD's package announces the pretty host name.
 
 The script that checks the images of hifiberry-os asks for `hifiberry-mpd` by
 name.
-
-hifiberry-mpd has to start when it is installed in place of ampd. Until then
-it starts with the next reboot. Its package is `packages/mpd` in hifiberry-os:
-`debian/postinst` only restarts an MPD that already runs.

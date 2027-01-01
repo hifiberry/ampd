@@ -3,9 +3,9 @@
 #
 # The processor of a Raspberry Pi 3 (Cortex-A53) can load from a wrong address
 # if ADRP is one of the last two instructions of a 4 kB page and certain loads
-# and stores follow: ARM's erratum 843419. Linkers avoid that, but GNU ld does
-# not if it also strips the program. Where it happens depends on the layout of
-# the program, so it comes and goes with any change. Fails if there is one.
+# and stores follow: ARM's erratum 843419. Linkers avoid that, but GNU ld
+# 2.44 misses some places; lld does not. Where it happens depends on the layout
+# of the program, so it comes and goes with any change. Fails if there is one.
 use strict;
 use warnings;
 
