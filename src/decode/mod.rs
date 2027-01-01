@@ -4,8 +4,10 @@
 //! rusty_aac, because Symphonia leaves out the high half of HE-AAC, Opus to
 //! ruopus, and AC-3 and E-AC-3 to filmcraft-ac3. Of Dolby Atmos in E-AC-3 that
 //! is the 5.1 mix every such file has. Samples are 32 bit and fill the range
-//! from the top, so whole-number formats pass through unchanged.
+//! from the top, so whole-number formats pass through unchanged. DSD is turned
+//! into PCM here, see [`dsd`].
 
+mod dsd;
 mod mp4;
 
 use filmcraft_ac3::Decoder as Ac3Decoder;
@@ -68,7 +70,15 @@ const MAX_CHANNELS: u32 = 8;
 /// seek goes this much further back and leaves the start out.
 const PREROLL_MS: u64 = 120;
 
-pub struct Decoder {
+pub struct Decoder(Kind);
+
+enum Kind {
+    Packets(Box<Packets>),
+    Dsd(Box<dsd::Dsd>),
+}
+
+/// Every format whose files hold packets, or samples of PCM.
+struct Packets {
     reader: Box<dyn FormatReader>,
     codec: Codec,
     params: AudioCodecParameters,
@@ -194,7 +204,53 @@ impl Codec {
 
 impl Decoder {
     /// `extension` helps to tell the format; the content decides.
-    pub fn open(mut source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Decoder> {
+    pub fn open(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Decoder> {
+        let mut source = Some(source);
+        let kind = match (dsd::Dsd::open(&mut source)?, source) {
+            (Some(dsd), _) => Kind::Dsd(Box::new(dsd)),
+            (None, Some(source)) => Kind::Packets(Box::new(Packets::open(source, extension)?)),
+            (None, None) => return Err(Error::Unsupported),
+        };
+        Ok(Decoder(kind))
+    }
+
+    pub fn format(&self) -> Format {
+        match &self.0 {
+            Kind::Packets(p) => p.format,
+            Kind::Dsd(d) => d.format(),
+        }
+    }
+
+    /// None if the source does not say, such as a radio station.
+    pub fn duration_ms(&self) -> Option<u64> {
+        match &self.0 {
+            Kind::Packets(p) => p.duration_ms,
+            Kind::Dsd(d) => Some(d.duration_ms()),
+        }
+    }
+
+    /// The next samples, or None at the end.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<Block>> {
+        match &mut self.0 {
+            Kind::Packets(p) => p.next(),
+            Kind::Dsd(d) => d.next(),
+        }
+    }
+
+    pub fn seek(&mut self, to_ms: u64) -> Result<()> {
+        match &mut self.0 {
+            Kind::Packets(p) => p.seek(to_ms),
+            Kind::Dsd(d) => {
+                d.seek(to_ms);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Packets {
+    fn open(mut source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Packets> {
         let mut hint = Hint::new();
         if let Some(e) = extension {
             hint.with_extension(e);
@@ -223,7 +279,7 @@ impl Decoder {
             // Symphonia has cut it, and counts time from the music.
             _ => 0,
         };
-        let mut decoder = Decoder {
+        let mut decoder = Packets {
             track: track.id,
             time_base: track.time_base,
             start,
@@ -245,18 +301,7 @@ impl Decoder {
         Ok(decoder)
     }
 
-    pub fn format(&self) -> Format {
-        self.format
-    }
-
-    /// None if the source does not say, such as a radio station.
-    pub fn duration_ms(&self) -> Option<u64> {
-        self.duration_ms
-    }
-
-    /// The next samples, or None at the end.
-    #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<Block>> {
+    fn next(&mut self) -> Result<Option<Block>> {
         if let Some(block) = self.pending.take() {
             return Ok(Some(block));
         }
@@ -339,7 +384,7 @@ impl Decoder {
         })
     }
 
-    pub fn seek(&mut self, to_ms: u64) -> Result<()> {
+    fn seek(&mut self, to_ms: u64) -> Result<()> {
         let track_id = self.track;
         // Longer than any music, and short enough to calculate with.
         let to_ms = to_ms.min(1 << 40);

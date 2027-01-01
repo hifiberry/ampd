@@ -1,6 +1,6 @@
 [package]
 name = "ampd"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Music player daemon that speaks the MPD protocol"
@@ -44,4 +44,6 @@ alsa-output = ["dep:alsa"]
 [profile.release]
 lto = "thin"
 codegen-units = 4
-strip = true
+# Not "strip": GNU ld leaves out a fix for the processor of the Raspberry Pi 3
+# then, see packaging/check-a53. The package is stripped later.
+strip = false

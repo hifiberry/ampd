@@ -27,7 +27,7 @@ need, and we want a new code base of our own **[decided]**.
   outputs or outputs other than ALSA **[decided]**, as part of choosing
   "common MPD apps".
 - WMA, APE, WavPack and tracker files **[decided]**. DSD comes later
-  **[decided]**.
+  **[decided]**; since 0.2.0 it is turned into PCM.
 - Fetching metadata from the internet. `acr` keeps doing that.
 
 ## Anti-goals
@@ -139,6 +139,7 @@ and one iOS client.
 | FLAC, MP3, Vorbis, WAV, ALAC, AIFF | Symphonia 0.6 | not yet |
 | AAC, HE-AAC | `rusty_aac` 2.3 | 8 of 8 live stations match FFmpeg (correlation 0.99999 or better) |
 | Opus | `ruopus` 0.2 | matches libopus at 24, 64 and 160 kbit/s (0.99998) |
+| DSD (DSF, DFF) | own filter | to PCM, 176.4 or 192 kHz; DST is refused |
 | AC-3, E-AC-3 | `filmcraft-ac3` 0.9 | two songs in 5.1 match FFmpeg (0.999 or better) |
 
 `syom`, the other AAC candidate, failed on 5 of the same 8 stations. Symphonia

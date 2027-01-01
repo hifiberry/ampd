@@ -7,8 +7,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Raise it when the tables change. An older database is rebuilt by a scan.
-const SCHEMA_VERSION: i64 = 2;
+/// Raise it when the tables change, or when more kinds of files can be read or
+/// played: folders that did not change are not looked into again. An older database is rebuilt by a scan.
+const SCHEMA_VERSION: i64 = 3;
 
 /// Tables that end in `_info` and `_split` hold what clients sent. They are
 /// keyed by name or by stable id and never touched by a scan.
