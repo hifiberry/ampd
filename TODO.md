@@ -3,11 +3,6 @@
 What is planned and in which order is in
 `docs/superpowers/specs/2026-12-30-ampd-design.md`. This is what was put off.
 
-## Measure on a Raspberry Pi 3
-
-Memory, scan time and CPU load are known from a workstation only. Start:
-build with `--features alsa-output` for arm64, then scan a real library.
-
 ## Encrypted HLS
 
 `src/source/hls.rs` refuses stations with `EXT-X-KEY` (AES-128) and playlists
@@ -32,3 +27,10 @@ also while ampd is stopped. MPD's package announces the pretty host name.
 
 The script that checks the images of hifiberry-os asks for `hifiberry-mpd` by
 name.
+
+`hbos-minimal` and `hbos-full` have to be released in version 0.17 first. With
+0.16, installing ampd removes them.
+
+hifiberry-mpd has to start when it is installed in place of ampd. Until then
+it starts with the next reboot. Its package is `packages/mpd` in hifiberry-os:
+`debian/postinst` only restarts an MPD that already runs.
