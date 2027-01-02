@@ -27,6 +27,9 @@ const AHEAD_MS: u64 = 3000;
 const STREAM_AHEAD_MS: u64 = 10_000;
 /// A station starts, and starts again after it ran dry, with this much.
 const STREAM_START_MS: u64 = 1500;
+/// A song starts, and goes on after a seek, with this much: a file server can
+/// take a moment for the next part.
+const SONG_START_MS: u64 = 500;
 /// Enough, whatever the format: 40 MB.
 const AHEAD_SAMPLES: usize = 10_000_000;
 /// Commands take effect between two pieces, so they are kept short.
@@ -132,8 +135,8 @@ struct Inner {
     decoded: Option<u64>,
     /// Whoever loads the target's sound stops when this is cancelled.
     cancel: Cancel,
-    /// The play that is a station, while it gathers sound to start with.
-    gathering: Option<u64>,
+    /// The play that gathers sound to start with, and how much, in ms.
+    gathering: Option<(u64, u64)>,
     /// Changes when what was written before no longer counts.
     epoch: u64,
     discard: bool,
@@ -191,10 +194,10 @@ impl Inner {
         std::mem::take(&mut self.cancel).cancel();
     }
 
-    /// A station has not enough sound yet to start with.
+    /// There is not enough sound yet to start with.
     fn gathers(&mut self) -> bool {
-        let Some(play) = self.gathering else { return false };
-        let done = self.decoded == Some(play) || self.buffered_ms() >= STREAM_START_MS || self.buffered_samples() >= AHEAD_SAMPLES
+        let Some((play, enough_ms)) = self.gathering else { return false };
+        let done = self.decoded == Some(play) || self.buffered_ms() >= enough_ms || self.buffered_samples() >= AHEAD_SAMPLES
             // What plays before it goes on.
             || matches!(self.pieces.front(), Some(Piece::Sound { play: p, .. } | Piece::Failed { play: p, .. }) if *p != play);
         if done && self.pieces.front().is_some_and(|p| matches!(p, Piece::Sound { play: p, .. } if *p == play)) {
@@ -598,8 +601,13 @@ fn decode_ahead(shared: &Shared, open: &Opener) {
                 match opened {
                     Ok(song) => {
                         let mut inner = shared.lock();
-                        if inner.job == job && song.stream.is_some() {
-                            inner.gathering = Some(target.play);
+                        if inner.job == job {
+                            if song.stream.is_some() {
+                                inner.gathering = Some((target.play, STREAM_START_MS));
+                            } else if inner.heard.play == target.play {
+                                // Not if it follows another song: that one still plays.
+                                inner.gathering = Some((target.play, SONG_START_MS));
+                            }
                         }
                         source = Some(Source { target, song, frames: 0, tags: None });
                         continue;
@@ -812,7 +820,7 @@ fn feed(shared: &Shared, mut output: Box<dyn Output>) {
                         let first = inner.heard.format.is_none() || inner.heard.tags != tags;
                         if tags.is_some() && inner.pieces.is_empty() && inner.decoded != Some(play) {
                             // Ran dry. Better one longer gap than many.
-                            inner.gathering = Some(play);
+                            inner.gathering = Some((play, STREAM_START_MS));
                         }
                         inner.heard = Heard {
                             play,

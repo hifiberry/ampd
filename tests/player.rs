@@ -545,3 +545,89 @@ fn the_length_of_one_song_is_not_shown_for_another() {
     assert_eq!(p.status().duration_ms, None);
     out.allow(ALL);
 }
+
+/// A file on a server that answers up to some place, and the rest when told.
+/// Its end, where tags can be, is there at once.
+struct Slow {
+    data: std::io::Cursor<Vec<u8>>,
+    until: u64,
+    go: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl std::io::Read for Slow {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let at = self.data.position();
+        let mut go = self.go.0.lock().unwrap();
+        let tags = self.data.get_ref().len() as u64 - 4096;
+        while (self.until..tags).contains(&at) && !*go {
+            go = self.go.1.wait(go).unwrap();
+        }
+        let most = if *go || at >= tags { buf.len() } else { buf.len().min((self.until - at) as usize) };
+        self.data.read(&mut buf[..most])
+    }
+}
+
+impl std::io::Seek for Slow {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(to)
+    }
+}
+
+impl symphonia::core::io::MediaSource for Slow {
+    fn is_seekable(&self) -> bool { true }
+    fn byte_len(&self) -> Option<u64> { Some(self.data.get_ref().len() as u64) }
+}
+
+/// Two seconds, of which `ready_ms` after `from_ms` can be read at once.
+fn slow_song(from_ms: u64, ready_ms: u64) -> (Player, Recorder, Arc<(Mutex<bool>, Condvar)>) {
+    const BYTES: u64 = 88_200;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + 2 * BYTES as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(44_100u32.to_le_bytes());
+    wav.extend((BYTES as u32).to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend((2 * BYTES as u32).to_le_bytes());
+    wav.resize(44 + 2 * BYTES as usize, 1);
+    let go = Arc::new((Mutex::new(false), Condvar::new()));
+    let (out, gate) = (Recorder::default(), go.clone());
+    out.allow(ALL);
+    let p = Player::new(
+        Arc::new(move |_: &str, _: &Cancel| {
+            let data = std::io::Cursor::new(wav.clone());
+            let slow = Slow { data, until: 44 + (from_ms + ready_ms) * BYTES / 1000, go: gate.clone() };
+            Ok(source::Song {
+                decoder: ampd::decode::Decoder::open(Box::new(slow), Some("wav"))?,
+                gains: Default::default(),
+                stream: None,
+            })
+        }),
+        Box::new(out.clone()),
+    );
+    p.edit(|q| q.insert(vec!["slow.wav".into()], None)).unwrap();
+    (p, out, go)
+}
+
+/// Otherwise the device runs dry if the server takes a moment for the rest.
+#[test]
+fn a_song_starts_with_some_sound_in_reserve() {
+    for from_ms in [0, 1000] {
+        let (p, out, go) = slow_song(from_ms, 300);
+        let id = p.queue(|q| q.items()[0].id);
+        p.seek(Some(id), from_ms).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(out.get(|h| h.samples.len()), 0, "from {from_ms} ms");
+        *go.0.lock().unwrap() = true;
+        go.1.notify_all();
+        wait("the sound", || out.get(|h| h.samples.len()) > SONG / 2);
+    }
+}
+
+#[test]
+fn a_song_does_not_wait_for_more_than_it_needs_to_start() {
+    let (p, out, go) = slow_song(0, 1000);
+    p.play(None).unwrap();
+    wait("the sound", || out.get(|h| h.samples.len()) > SONG / 2);
+    *go.0.lock().unwrap() = true;
+    go.1.notify_all();
+}
