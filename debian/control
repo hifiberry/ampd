@@ -2,7 +2,7 @@ Source: hifiberry-ampd
 Section: sound
 Priority: optional
 Maintainer: HiFiBerry <support@hifiberry.com>
-Build-Depends: debhelper-compat (= 13), pkgconf, libasound2-dev
+Build-Depends: debhelper-compat (= 13), lld [arm64], pkgconf, libasound2-dev
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
 

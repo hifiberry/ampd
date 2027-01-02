@@ -7,6 +7,10 @@ export PKG_CONFIG_ALLOW_CROSS = 1
 export PKG_CONFIG_LIBDIR = /usr/lib/$(DEB_HOST_MULTIARCH)/pkgconfig:/usr/share/pkgconfig
 LINKER = CARGO_TARGET_$(shell echo $(RUST_TYPE) | tr a-z- A-Z_)_LINKER
 export $(LINKER) = $(DEB_HOST_GNU_TYPE)-gcc
+ifeq ($(DEB_HOST_ARCH),arm64)
+# GNU ld misses places that fail on a Raspberry Pi 3, see packaging/check-a53.
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--fix-cortex-a53-843419
+endif
 
 %:
 	dh $@
